@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="290" viewBox="0 0 1120 290" role="img" aria-labelledby="title description">
+  <title id="title">Netwatch</title>
+  <desc id="description">An Omarchy network monitor illustrated by a pixel chart for download and upload traffic.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#151b27"/>
+      <stop offset="1" stop-color="#242b49"/>
+    </linearGradient>
+    <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#9db8ff" fill-opacity=".26"/>
+    </pattern>
+    <pattern id="cells" x="669" y="130" width="10" height="10" patternUnits="userSpaceOnUse">
+      <rect width="7" height="7" rx="1" fill="#b3c2f0" fill-opacity=".13"/>
+    </pattern>
+    <pattern id="download" x="669" y="130" width="10" height="10" patternUnits="userSpaceOnUse">
+      <rect width="7" height="7" rx="1" fill="#9db8ff"/>
+    </pattern>
+    <pattern id="upload" x="669" y="130" width="10" height="10" patternUnits="userSpaceOnUse">
+      <rect width="7" height="7" rx="1" fill="#a2e3dc" fill-opacity=".82"/>
+    </pattern>
+  </defs>
+  <rect x=".5" y=".5" width="1119" height="289" rx="18" fill="url(#background)" stroke="#4b5678"/>
+  <rect x="590" y="71" width="478" height="192" fill="url(#grid)"/>
+  <path d="M54 61h1012" stroke="#a9bafa" stroke-opacity=".22"/>
+  <path d="M54 61h76" stroke="#9db8ff" stroke-width="2"/>
+  <g font-family="ui-monospace, Menlo, Consolas, monospace">
+    <text x="54" y="40" fill="#bec8e3" font-size="13" letter-spacing="2.6">OMARCHY / SHELL PLUGINS</text>
+    <text x="1066" y="40" text-anchor="end" fill="#acbfff" font-size="13" letter-spacing="2">NETWORK MONITOR</text>
+    <text x="53" y="160" fill="#eff3ff" font-size="68" font-weight="700" letter-spacing="-3">Netwatch</text>
+    <text x="56" y="206" fill="#bec8e3" font-size="21">See where your traffic goes.</text>
+    <rect x="56" y="230" width="149" height="27" rx="5" fill="#293451" stroke="#6073a1"/>
+    <text x="130.5" y="248" text-anchor="middle" fill="#d2dcff" font-size="13">Traffic metadata</text>
+
+    <rect x="658" y="96" width="390" height="156" rx="10" fill="#0c121c" fill-opacity=".65"/>
+    <rect x="648" y="86" width="390" height="156" rx="10" fill="#191f32" stroke="#6073a1"/>
+    <circle cx="672" cy="108" r="3" fill="#a2e3dc"/>
+    <text x="684" y="113" fill="#d9e3ff" font-size="13">LIVE TRAFFIC</text>
+    <text x="1018" y="113" text-anchor="end" fill="#bec8e3" font-size="12">LAST 5 MIN</text>
+    <rect x="669" y="130" width="350" height="87" fill="url(#cells)"/>
+    <path d="M669 180v-10h20v-10h20v-10h20v10h20v-20h20v-10h20v20h20v10h20v10h30v-10h20v-10h20v-10h10v-10h20v10h20v10h20v10h20v10h10v10Z" fill="url(#download)"/>
+    <path d="M669 180h350v10h-20v10h-20v10h-30v-10h-40v-10h-20v10h-30v10h-30v-10h-30v-10h-30v10h-30v-10h-40v10h-20v-10h-10Z" fill="url(#upload)"/>
+    <path d="M666 179.5h354" stroke="#cfdcff" stroke-opacity=".44"/>
+    <text x="669" y="230" fill="#9db8ff" font-size="10">DOWNLOAD</text>
+    <text x="1018" y="230" text-anchor="end" fill="#a2e3dc" font-size="10">UPLOAD</text>
+  </g>
+</svg>

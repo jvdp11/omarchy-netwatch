@@ -8,4 +8,5 @@
 ## Marketplace releases
 
 - Keep the base install usable without root, IP database downloads, or an AI backend. List optional packages, network access, and privileged actions in the README; keep previews synthetic.
+- Keep the Marketplace `preview.png` at the repository root. Put README-only images in `assets/`.
 - Use the upstream [submission guide](https://github.com/omacom/omarchy-plugin-marketplace/blob/main/SUBMISSION.md) and [security baseline](https://github.com/omacom/omarchy-plugin-marketplace/blob/main/SECURITY.md#automated-security-baseline). Check the public release commit, not just the working tree. A local preflight is not Marketplace verification. If the optional helper installer ships, disclose its privileged actions and systemd services in the submission notes.

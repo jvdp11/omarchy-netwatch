@@ -1,14 +1,16 @@
-# Omarchy Netwatch
+# ![Netwatch for Omarchy](assets/readme-banner.svg)
 
-A [Little Snitch](https://www.obdev.at/products/littlesnitch/)-style network
-monitor for the [Omarchy](https://omarchy.org) bar. It shows live speeds and
-sampled connections per app, with domain and vendor labels where available, draws a pixel
-world map of where your traffic goes, reviews it with AI when you ask, and
-blocks domains system-wide while counting who keeps trying.
+**See which apps are talking to the internet.** Netwatch is a
+[Little Snitch](https://www.obdev.at/products/littlesnitch/)-style monitor for
+the [Omarchy](https://omarchy.org) bar. Watch live speeds, inspect connections
+per app, and see where your traffic goes on a pixel map. Netwatch reads
+connection metadata, not packet contents.
+
+[Install](#install) · [Usage](#usage) · [Settings](#settings) · [Blocking](#blocking) · [Privacy](#privacy-and-network)
 
 ![Netwatch Overview showing download and upload history, top apps, and top destinations](preview.png)
 
-*Screenshots use synthetic traffic and settings.*
+*Netwatch Overview with synthetic traffic and settings.*
 
 - **Runs as your user.** No root is needed for monitoring, history, the map,
   alerts, the AI review or the CVE tab.
@@ -20,6 +22,9 @@ blocks domains system-wide while counting who keeps trying.
 Built for the Omarchy 4.6 shell. The interface is in English.
 
 ## Contents
+
+<details>
+<summary>Open the full guide</summary>
 
 - [Features](#features)
 - [Requirements](#requirements)
@@ -39,6 +44,8 @@ Built for the Omarchy 4.6 shell. The interface is in English.
 - [Remove](#remove)
 - [Develop](#develop)
 - [License](#license)
+
+</details>
 
 ## Features
 
@@ -132,7 +139,7 @@ times, and recorded bytes received and sent. UDP byte counts aren't available.
 This reads the existing local log and makes no lookup or AI request. The
 panel sends filter values over a private subprocess pipe.
 
-![Netwatch Log with an expanded connection showing its address, protocol, timestamps, and transferred bytes](traffic-inspector.png)
+![Netwatch Log with an expanded connection showing its address, protocol, timestamps, and transferred bytes](assets/traffic-inspector.png)
 
 ### Settings
 
@@ -160,9 +167,9 @@ model depending on its configuration. Reviews run on demand.
 <details>
 <summary>Settings screenshots (synthetic data)</summary>
 
-![Dark Settings dashboard with collector, DNS, blocking, GeoIP and AI status cards](settings.png)
+![Dark Settings dashboard with collector, DNS, blocking, GeoIP and AI status cards](assets/settings.png)
 
-![Compact light Settings showing reverse DNS and a cloud-triage disclosure](settings-privacy.png)
+![Compact light Settings showing reverse DNS and a cloud-triage disclosure](assets/settings-privacy.png)
 
 </details>
 
