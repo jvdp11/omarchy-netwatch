@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "jvdp.netwatch",
+  "name": "Omarchy Netwatch",
+  "version": "1.0.0",
+  "author": "jvdp",
+  "license": "MIT",
+  "description": "Little Snitch-style network monitor for the Omarchy bar: live speeds and history, connections per app resolved to domains and vendors, a world map of your traffic, on-demand AI review and system-wide domain blocking.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Netwatch",
+    "description": "Network speeds, connections per app, a traffic map, AI review and domain blocking",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

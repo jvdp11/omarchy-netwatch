@@ -1,0 +1,400 @@
+#!/usr/bin/python3 -I
+"""System-wide domain blocking for jvdp.netwatch (runs as root via pkexec).
+
+    netwatch-block block DOMAIN [HOST ...] [--also DOMAIN [HOST ...]]... [--note TEXT]
+    netwatch-block unblock DOMAIN
+    netwatch-block apply          # re-create /etc/hosts section + firewall (boot)
+    netwatch-block clear          # unblock everything (uninstall)
+    netwatch-block list
+
+Blocks a domain (and the hostnames under it that Netwatch has seen) for every
+program on the machine through /etc/hosts, which systemd-resolved reads before
+asking any DNS server. IPv6 answers are "100::1" (RFC 6666 discard, rejected
+by nftables so blocked IPv6 never connects to localhost ::1). IPv4 answers are a
+per-domain "sinkhole" address 127.77.x.y: one nftables rule (table
+inet omarchy_netwatch) redirects TCP to those addresses, from the user who
+installed the helpers only, to the Netwatch collector on 127.0.0.1:47777, which
+records which app tried which blocked domain and closes the connection at once.
+Everything else to those addresses (other users, root, UDP) is refused. Without
+the collector running, the connection is simply refused: still blocked.
+
+Only a marked section of /etc/hosts is touched; everything else is kept as is.
+The list lives in /etc/omarchy-netwatch/blocklist.json (readable by all, so
+the panel can show it). Every name is validated as a plain DNS hostname, so
+nothing else can be written into /etc/hosts.
+
+Installed root-owned by netwatch-install-helpers; never run it from a
+user-writable path as root.
+"""
+
+import copy
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HOSTS = "/etc/hosts"
+STATE_DIR = "/etc/omarchy-netwatch"
+STATE = STATE_DIR + "/blocklist.json"
+OWNER = STATE_DIR + "/owner"       # uid whose connections go to the sinkhole (written by the installer)
+LOCK = STATE_DIR + "/.lock"
+BEGIN = "# >>> omarchy-netwatch blocklist (managed by Netwatch; edit there, not here)"
+END = "# <<< omarchy-netwatch blocklist"
+# Matched with fullmatch: "$" alone would let a trailing newline through.
+NAME_RE = re.compile(r"(?=.{1,253}\Z)(?!-)([a-z0-9_-]{1,63}\.)+[a-z][a-z0-9-]{1,62}")
+MAX_HOSTS = 200               # names under one domain, per call
+MAX_DOMAINS = 2000            # blocked domains in total
+MAX_STATE_BYTES = 16 * 1024 * 1024
+SINK_NET = "127.77"           # sinkhole addresses 127.77.0.1 ... 127.77.255.254
+SINK_V6 = "100::1"            # RFC 6666 discard address (never routes to ::1 localhost)
+SINK_PORT = 47777             # where the collector listens (as the user)
+NFT_TABLE = "omarchy_netwatch"
+SAFE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+# Never block names the system itself depends on, nor anything under them.
+PROTECTED = {"localhost", "localhost.localdomain", "local", "arpa", "in-addr.arpa", "ip6.arpa",
+             "archlinux.org", "pkgbuild.com", "omarchy.org", "github.com", "githubusercontent.com"}
+
+
+def _tool(name):
+    return shutil.which(name, path=SAFE_PATH) or f"/usr/bin/{name}"
+
+
+def die(msg, code=2):
+    print(json.dumps({"ok": False, "error": msg}))
+    sys.exit(code)
+
+
+def valid(name):
+    """The name as a plain lower-case hostname, or None."""
+    name = str(name).strip(" \t").lower().rstrip(".")
+    return name if NAME_RE.fullmatch(name) else None
+
+
+def clean(name):
+    found = valid(name)
+    if found is None:
+        die(f"not a valid domain name: {str(name)[:80]!r}")
+    return found
+
+
+def protected(domain):
+    return any(domain == p or domain.endswith("." + p) for p in PROTECTED)
+
+
+def load():
+    try:
+        with open(STATE, "rb") as f:
+            raw = f.read(MAX_STATE_BYTES + 1)
+        data = json.loads(raw) if len(raw) <= MAX_STATE_BYTES else {}
+    except (OSError, ValueError, RecursionError):
+        return {"domains": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("domains"), dict):
+        return {"domains": {}}
+    domains = {}
+    for domain, entry in data["domains"].items():
+        if valid(domain) != domain or protected(domain) or not isinstance(entry, dict):
+            continue
+        hosts = entry.get("hosts")
+        entry["hosts"] = sorted({h for h in hosts if isinstance(h, str) and valid(h) == h
+                                 and h.endswith("." + domain) and not protected(h)})[:MAX_HOSTS * 5] if isinstance(hosts, list) else []
+        domains[domain] = entry
+    data["domains"] = domains
+    return data
+
+
+def replace_file(path, text, mode, uid=0, gid=0, **enc):
+    """Write text next to path and move it into place; nothing is left behind on failure."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix="." + os.path.basename(path) + ".netwatch.")
+    try:
+        with os.fdopen(fd, "w", **enc) as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.chown(tmp, uid, gid)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save(data):
+    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+    replace_file(STATE, json.dumps(data, indent=2), 0o644, encoding="utf-8")
+
+
+def owner_uid():
+    """The uid whose connections to the sinkhole range are counted, or None."""
+    try:
+        with open(OWNER, encoding="ascii") as f:
+            uid = int(f.read().strip())
+    except (OSError, ValueError):
+        try:
+            uid = int(os.environ.get("PKEXEC_UID", ""))
+        except ValueError:
+            return None
+    return uid if 0 < uid < 2**31 else None
+
+
+# /etc/hosts may hold bytes that aren't UTF-8; they must come back out unchanged.
+HOSTS_ENC = {"encoding": "utf-8", "errors": "surrogateescape", "newline": "\n"}
+
+
+def write_hosts(data):
+    hosts = os.path.realpath(HOSTS)   # a symlinked /etc/hosts stays a symlink
+    with open(hosts, **HOSTS_ENC) as f:
+        original, st = f.read(), os.fstat(f.fileno())
+    # Split only on Unix newlines, so CRLFs and other bytes outside our block
+    # survive. Refuse an incomplete or duplicate marker instead of dropping
+    # unrelated host mappings.
+    lines = original.split("\n")
+    start = [i for i, line in enumerate(lines) if line.rstrip("\r") == BEGIN]
+    stop = [i for i, line in enumerate(lines) if line.rstrip("\r") == END]
+    if start or stop:
+        if len(start) != 1 or len(stop) != 1 or start[0] >= stop[0]:
+            raise RuntimeError("unmatched Netwatch markers in /etc/hosts")
+        out = "\n".join(lines[:start[0]] + lines[stop[0] + 1:])
+    else:
+        out = original
+
+    # An explicitly blocked child takes precedence over its parent's host
+    # list; send each hostname to just one sink to keep counters attributable.
+    entries = {}
+    for d, e in sorted(data["domains"].items(), key=lambda item: item[0].count(".")):
+        for h in [d, *e["hosts"]]:
+            entries[h] = e["sink"]
+    if entries:
+        if out and not out.endswith("\n"):
+            out += "\n"
+        block = [BEGIN]
+        for name, sink in sorted(entries.items()):
+            block.extend((f"{sink:<15} {name}", f"{SINK_V6:<15} {name}"))
+        out += "\n".join([*block, END, ""])
+    if out == original:
+        return None
+    replace_file(hosts, out, st.st_mode & 0o0777, st.st_uid, st.st_gid, **HOSTS_ENC)
+    return hosts, original, out, st
+
+
+def undo_hosts(snapshot):
+    if snapshot is None:
+        return
+    hosts, original, expected, st = snapshot
+    with open(hosts, **HOSTS_ENC) as f:
+        if f.read() != expected:
+            raise RuntimeError("/etc/hosts changed during rollback")
+    replace_file(hosts, original, st.st_mode & 0o0777, st.st_uid, st.st_gid, **HOSTS_ENC)
+
+
+def flush_caches():
+    try:
+        subprocess.run([_tool("resolvectl"), "flush-caches"], check=False, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass  # the durable block has already changed; DNS entries expire on their own
+
+
+def valid_sink(ip):
+    m = re.fullmatch(re.escape(SINK_NET) + r"\.(0|[1-9][0-9]{0,2})\.([1-9][0-9]{0,2})", str(ip or ""))
+    if not m:
+        return False
+    a, b = int(m.group(1)), int(m.group(2))
+    return 0 <= a <= 255 and 1 <= b <= 254
+
+
+def assign_sinks(data):
+    """Give every domain its own 127.77.x.y address, keeping valid unique existing ones."""
+    used = set()
+    need = []
+    for domain in sorted(data["domains"]):
+        entry = data["domains"][domain]
+        sink = entry.get("sink")
+        if valid_sink(sink) and sink not in used:
+            used.add(sink)
+        else:
+            need.append(entry)
+    n = 1
+    for entry in need:
+        while f"{SINK_NET}.{n // 256}.{n % 256}" in used or n % 256 in (0, 255):
+            n += 1
+        if n >= 256 * 256:
+            die("no sinkhole address left; unblock something first")
+        entry["sink"] = f"{SINK_NET}.{n // 256}.{n % 256}"
+        used.add(entry["sink"])
+
+
+def write_firewall(data):
+    """nftables: the owner's TCP to the sinkhole range goes to the collector; all else is refused.
+
+    The collector is an unprivileged listener, so only the user it belongs to is
+    sent there: traffic from root or other accounts never reaches a port that
+    any local user could bind. Without a known owner nothing is redirected.
+    """
+    if data["domains"]:
+        uid = owner_uid()
+        redirect = (f"ip daddr {SINK_NET}.0.0/16 meta l4proto tcp meta skuid {uid} counter redirect to :{SINK_PORT}"
+                    if uid is not None else "")
+        rules = f"""
+table inet {NFT_TABLE}
+delete table inet {NFT_TABLE}
+table inet {NFT_TABLE} {{
+  chain sink_nat {{
+    type nat hook output priority dstnat; policy accept;
+    {redirect}
+  }}
+  chain sink_filter {{
+    type filter hook output priority filter; policy accept;
+    ip daddr {SINK_NET}.0.0/16 meta l4proto tcp counter reject with tcp reset
+    ip daddr {SINK_NET}.0.0/16 counter reject
+    ip6 daddr {SINK_V6} meta l4proto tcp counter reject with tcp reset
+    ip6 daddr {SINK_V6} counter reject
+  }}
+}}
+"""
+    else:
+        rules = f"table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n"
+    subprocess.run([_tool("nft"), "-f", "-"], input=rules, text=True, check=True, capture_output=True, timeout=10)
+
+
+def apply(data, previous):
+    # When adding/keeping blocks, put the firewall up before /etc/hosts points
+    # traffic at 127.77.0.0/16; when clearing all blocks, clean /etc/hosts first
+    # so a write failure never leaves sinkhole entries without the reject rule.
+    assign_sinks(data)
+    snapshot, firewall_written = None, False
+    try:
+        if data["domains"]:
+            write_firewall(data)
+            firewall_written = True
+            snapshot = write_hosts(data)
+        else:
+            snapshot = write_hosts(data)
+            write_firewall(data)
+            firewall_written = True
+        save(data)
+    except Exception as failure:
+        try:
+            if not data["domains"] and firewall_written:
+                # Restore rejects before restoring the old sinkhole mappings.
+                write_firewall(previous)
+            undo_hosts(snapshot)
+            if data["domains"] and firewall_written:
+                write_firewall(previous)
+        except Exception as rollback:
+            raise RuntimeError(f"{failure}; rollback failed: {rollback}") from failure
+        raise
+    finally:
+        if snapshot is not None:
+            flush_caches()
+
+
+def groups(args):
+    """block's arguments as [[DOMAIN, HOST, ...], ...], split on --also."""
+    out = [[]]
+    for a in args:
+        if a == "--also":
+            out.append([])
+        else:
+            out[-1].append(a)
+    return [g for g in out if g]
+
+
+def main():
+    if os.geteuid() != 0:
+        die("must run as root (via pkexec)")
+    if len(sys.argv) < 2:
+        die("usage: netwatch-block block DOMAIN [HOST ...] [--also DOMAIN [HOST ...]] [--note TEXT]"
+            " | unblock DOMAIN | apply | clear | list")
+    cmd, args = sys.argv[1], sys.argv[2:]
+    note = ""
+    if "--note" in args:
+        i = args.index("--note")
+        note = "".join(c for c in " ".join(args[i + 1:]) if c.isprintable())[:200]
+        args = args[:i]
+
+    if cmd == "list":
+        print(json.dumps({"ok": True, **load()}))
+        return 0
+
+    # One change at a time: the list and /etc/hosts are read, changed and written back.
+    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+    lock = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return change(cmd, args, note)
+    finally:
+        os.close(lock)
+
+
+def change(cmd, args, note):
+    data = load()
+    previous = copy.deepcopy(data)
+
+    if cmd == "apply":
+        apply(data, previous)
+        print(json.dumps({"ok": True, "domains": len(data["domains"])}))
+        return 0
+
+    if cmd == "clear":
+        data["domains"] = {}
+        apply(data, previous)
+        print(json.dumps({"ok": True, "domains": 0}))
+        return 0
+
+    if cmd == "block":
+        wanted = groups(args)
+        if not wanted:
+            die("block needs a domain")
+        blocked = []
+        for group in wanted:
+            domain = clean(group[0])
+            if protected(domain):
+                die(f"{domain} is protected; blocking it would break the system")
+            # Names Netwatch saw under the domain. They come from the network, so
+            # one that isn't a plain hostname under it is left out, not fatal.
+            hosts = {h for h in map(valid, group[1:MAX_HOSTS + 1]) if h and h.endswith("." + domain) and not protected(h)}
+            entry = data["domains"].get(domain, {"added": time.time(), "note": note, "hosts": []})
+            prev_hosts = entry.get("hosts", []) if isinstance(entry.get("hosts"), list) else []
+            entry["hosts"] = sorted({h for h in prev_hosts if valid(h) == h and h.endswith("." + domain) and not protected(h)} | hosts)[:MAX_HOSTS * 5]
+            if note:
+                entry["note"] = note
+            data["domains"][domain] = entry
+            blocked.append(domain)
+        if len(data["domains"]) > MAX_DOMAINS:
+            die(f"more than {MAX_DOMAINS} blocked domains; unblock something first")
+        apply(data, previous)
+        first = data["domains"][blocked[0]]
+        print(json.dumps({"ok": True, "blocked": blocked[0], "all": blocked,
+                          "hosts": first["hosts"], "sink": first["sink"]}))
+        return 0
+
+    if cmd == "unblock":
+        if not args:
+            die("unblock needs a domain")
+        domain = clean(args[0])
+        if data["domains"].pop(domain, None) is None:
+            die(f"{domain} isn't blocked", 1)
+        apply(data, previous)
+        print(json.dumps({"ok": True, "unblocked": domain}))
+        return 0
+
+    die(f"unknown command {cmd!r}")
+
+
+def run():
+    try:
+        return main()
+    except Exception as e:  # nft missing, /etc/hosts read-only, ...: say so instead of a traceback
+        detail = e.stderr.strip() if isinstance(e, subprocess.CalledProcessError) and e.stderr else str(e)
+        die(f"{type(e).__name__}: {detail}"[:300], 3)
+
+
+if __name__ == "__main__":
+    sys.exit(run())

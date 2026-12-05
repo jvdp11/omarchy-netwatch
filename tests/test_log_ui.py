@@ -1,0 +1,215 @@
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WIDGET = (ROOT / "BarWidget.qml").read_text()
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class PanelUiTests(unittest.TestCase):
+    def run_js(self, functions, scenario):
+        js = "\n".join(re.search(rf"^  function {name}\(.*?^  \}}", WIDGET, re.M | re.S)[0]
+                       for name in functions)
+        subprocess.run(["node", "-e", "const assert = require('node:assert/strict');\n" + js + scenario], check=True)
+
+    def test_overview_bars_compare_live_rates_not_totals(self):
+        self.run_js(["liveRate", "peakLiveRate", "liveShares"], r"""
+const Qt = {point: (x, y) => [x, y]};
+const mixed = {rxRate: 8, txRate: 2};
+const upload = {rxRate: 0, txRate: 5};
+const idle = {rxRate: 0, txRate: 0, rx: 1000000000};
+const invalid = {rxRate: Infinity, txRate: -10};
+const peak = peakLiveRate([mixed, upload, idle, invalid]);
+assert.equal(peak, 10);
+assert.deepEqual(liveShares(mixed, peak), [.8, .2]);
+assert.deepEqual(liveShares(upload, peak), [0, .5]);
+assert.deepEqual(liveShares(idle, peak), [0, 0]);
+assert.deepEqual(liveShares(invalid, peak), [0, 0]);
+assert.deepEqual(liveShares(mixed, peakLiveRate([])), [0, 0]);
+""")
+
+    def test_exact_drill_in_and_broad_navigation(self):
+        self.run_js(["addOnce", "connRows", "showConnectionInLog", "showInLog", "showTab",
+                     "clearLogDestination", "setAppFilter", "setSearchFilter"], r"""
+let connSort = 'app', query = 'old', selectedApp = 'shared app', logScope = null, tab = 'connections';
+let logKind = 'ip'; const tabOrder = ['connections', 'log'];
+const app = 'a\u0001b', label = '192.0.2.1';
+const visibleConns = [{app, domain: label, org: label, ip: label, local: true}, {app, org: label, ip: label, local: false},
+                      {app, ip: label, local: true}, {app, ip: label, local: false}];
+const groups = connRows();
+assert.equal(new Set(groups.map(g => g.gid)).size, 3);
+for (const g of groups) {
+    assert.equal(g.lanOnly, g.kind === 'domain');
+    showConnectionInLog(g.app, g.kind, g.dest);
+    assert.deepEqual([tab, logScope], ['log', {app, search: '', kind: g.kind, value: label}]);
+    assert.deepEqual([selectedApp, query], ['shared app', 'old']);
+    assert.equal(g.n, g.kind === 'ip' ? 2 : 1);
+}
+setSearchFilter('refine'); setAppFilter('another'); clearLogDestination();
+assert.deepEqual(logScope, {app: 'another', search: 'refine', kind: '', value: ''});
+assert.deepEqual([selectedApp, query], ['shared app', 'old']);
+showConnectionInLog(app, 'domain', label);
+showTab('log');  // notification issues this even when already on the Log
+assert.equal(logScope, null);
+assert.deepEqual([selectedApp, query], ['shared app', 'old']);
+setAppFilter('ipc app'); setSearchFilter('ipc search');
+assert.deepEqual([selectedApp, query], ['ipc app', 'ipc search']);
+showConnectionInLog(app, 'domain', label);
+showInLog('broader site');
+assert.deepEqual([tab, selectedApp, query, logScope], ['log', '', 'broader site', null]);
+""")
+
+    def test_ipc_filters_and_keyboard_clear(self):
+        ipc = re.search(r"^    function onPanelRequestChanged\(\).*?^    \}", WIDGET, re.S | re.M)[0]
+        delete = re.search(r"^      onDeleteRequested: (.+)$", WIDGET, re.M)[1]
+        self.run_js([], ipc + "\nfunction pressDelete() {" + delete + "}\n" + r"""
+const root = {svc: {}, tab: 'log', typing: false, logScope: {kind: 'ip'}, query: '', selectedApp: 'shared',
+              clearLogDestination() { this.logScope.kind = '' }};
+root.svc.panelRequest = {query: 'notification target'};
+onPanelRequestChanged();
+assert.deepEqual([root.logScope, root.selectedApp, root.query], [null, 'shared', 'notification target']);
+root.logScope = {kind: 'org'}; root.svc.panelRequest = {app: 'chosen'};
+onPanelRequestChanged();
+assert.deepEqual([root.logScope, root.selectedApp], [null, 'chosen']);
+root.tab = 'connections'; root.svc.panelRequest = {log: true, query: 'example.test', app: 'Firefox'};
+onPanelRequestChanged();
+assert.deepEqual(root.logScope, {app: 'Firefox', search: 'example.test', kind: '', value: ''});
+assert.deepEqual([root.tab, root.selectedApp, root.query], ['log', 'chosen', 'notification target']);
+root.svc.panelRequest = {log: true, query: '', app: ''};
+onPanelRequestChanged();
+assert.deepEqual(root.logScope, {app: '', search: '', kind: '', value: ''});
+root.logScope = {kind: 'domain'}; root.typing = true; pressDelete();
+assert.equal(root.logScope.kind, 'domain');
+root.typing = false; pressDelete(); assert.equal(root.logScope.kind, '');
+""")
+
+    def test_identity_precision_and_recorded_details(self):
+        self.run_js(["flowKey", "observedTime", "flowDetails"], r"""
+const row = {id: '9007199254740993', first: 1.234, last: 2.678, app: '<i>app</i>', ip: '2001:db8::1',
+             port: '443', proto: 'tcp', rx: 100, tx: 0, domain: 'sub.example', site: 'example', org: 'vendor'};
+assert.equal(flowKey(row), flowKey({...row, last: 22, org: 'other vendor'}));
+assert.notEqual(flowKey(row), flowKey({...row, first: 3}));
+assert.notEqual(flowKey(row), flowKey({...row, id: '9007199254740992'}));
+assert.equal(flowKey({...row, id: undefined}), '');
+const text = flowDetails(row);
+for (const term of ['1970-01-01 00:00:01.234 UTC', '00:00:02.678 UTC', 'Remote IP: 2001:db8::1',
+                    'Transport: TCP', 'Remote port: 443', 'Received: 100 B', 'Sent: 0 B',
+                    'sub.example', 'Site: example', 'Network: vendor', 'App: <i>app</i>'])
+    assert.ok(text.includes(term), term);
+const udp = flowDetails({...row, proto: 'udp'});
+assert.match(udp, /unavailable/);
+assert.doesNotMatch(udp, /Received:|Sent:/);
+""")
+
+    def test_log_filters_use_query_character_limit(self):
+        self.run_js(["logTextTooLong", "refreshLog"], r"""
+const logApp = '', logKind = '', logValue = '', logActive = true;
+let logSearch = '\u{1f50d}'.repeat(1024), logFilterTooLong = logTextTooLong(logSearch);
+let calls = 0;
+const logQuery = {request() { calls += 1 }};
+const logDebounce = {stop() {}};
+function logSeconds() { return 3600 }
+assert.equal(logFilterTooLong, false);
+refreshLog();
+logSearch += 'x';
+logFilterTooLong = logTextTooLong(logSearch);
+assert.equal(logFilterTooLong, true);
+refreshLog();
+assert.equal(calls, 1);
+""")
+
+    def test_raw_scope_and_display_labels_stay_separate(self):
+        # Inspector text uses the widget's PlainText Hint. Shared controls get
+        # display-only delimiters; exact comparisons still use the raw strings.
+        self.assertIn("UiText.sharedText(root.logValue)", WIDGET)
+        self.assertIn("UiText.sharedText(root.activeApp)", WIDGET)
+        self.assertRegex(WIDGET, r"component Hint: Text \{\s*textFormat: Text\.PlainText")
+        self.run_js(["showConnectionInLog"], (ROOT / "UiText.js").read_text() + r"""
+let tab = '', logScope = null;
+showConnectionInLog('<b>app</b>', 'org', '<b>vendor</b>');
+assert.equal(logScope.value, '<b>vendor</b>');
+assert.equal(sharedText(logScope.value), '\u2039b\u203avendor\u2039/b\u203a');
+assert.equal(logScope.app, '<b>app</b>');
+""")
+
+
+class RecentViewportTests(unittest.TestCase):
+    def test_passive_refresh_preserves_manual_scroll(self):
+        runner = shutil.which("qmltestrunner") or "/usr/lib/qt6/bin/qmltestrunner"
+        if not Path(runner).is_file():
+            self.skipTest("Qt Quick Test is not installed")
+        # Render the actual row, model updater and footer without a panel window,
+        # collector or database. Keep theme tokens local to this offscreen fixture.
+        def part(start, end):
+            return WIDGET[WIDGET.index(start):WIDGET.index(end, WIDGET.index(start))]
+        fixture = """
+import QtQuick
+import QtTest
+Item {
+  id: root; width: 600; height: 220
+  property var logRecent: []
+  readonly property var logRowKeys: logRecent.map(flowKey)
+  property string inspectedKey: ""
+  property string logCursorKey: ""
+  property var logResult: null
+  property var svc: ({size: n => n + " B"})
+  property color fg: "white"; property color hoverFill: "gray"; property color selectedFill: "blue"
+  property string uiFont: "monospace"; property int rad: 2
+  QtObject {id: testStyle; property var font: ({caption: 12}); function space(n) { return n }}
+  function revealLogCursor() { logList.positionViewAtBeginning() }
+  function inspectFlow(r) { inspectedKey = flowKey(r) }
+""" + part("  ListModel { id: recentModel", "  // SQLite can reuse") + \
+            part("  onLogRowKeysChanged:", "  readonly property bool filtering") + \
+            part("  function flowKey(", "  function logSeconds(") + \
+            part("  function clock(", "  // Debounced refresh") + \
+            part("  component Hint:", "  component SettingRow:") + """
+  ListView {id: logList; anchors.fill: parent; currentIndex: -1;
+""" + part("          model: recentModel", "          header: Column") + \
+            part("          delegate: Rectangle {\n            id: recentRow", "        // ================= Map") + """
+  TestCase {
+    name: "RecentViewport"; when: windowShown
+    function test_refresh() {
+      root.logRecent = Array.from({length: 80}, (_, i) => ({
+        id: String(i), first: 1.125, last: 2, app: "app", ip: "::1", proto: "tcp", port: "80", rx: 12, tx: 0
+      }))
+      tryCompare(logList, "count", 80)
+      logList.positionViewAtIndex(0, ListView.Beginning)
+      const first = logList.itemAtIndex(0)
+      verify(first.Accessible.expandable)
+      compare(first.Accessible.name, "app to ::1, TCP")
+      first.Accessible.pressAction()
+      compare(root.inspectedKey, root.flowKey(root.logRecent[0]))
+      compare(first.Accessible.expanded, true)
+      root.logCursorKey = root.inspectedKey
+      logList.positionViewAtIndex(40, ListView.Beginning)
+      wait(30)
+      const y = logList.contentY
+      verify(y > logList.height)
+      root.logRecent = root.logRecent.slice().reverse()
+      root.logResult = {ok: true, logFlows: 80}
+      wait(30)
+      verify(Math.abs(logList.contentY - y) < logList.height)
+      compare(root.inspectedKey, root.flowKey(root.logRecent[79]))
+      root.logRecent = root.logRecent.slice(0, -1)
+      compare(root.inspectedKey, "")
+      compare(root.logCursorKey, "")
+      root.logResult = null
+    }
+  }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tst_recent.qml"
+            path.write_text(fixture.replace("Style.", "testStyle."))
+            result = subprocess.run([runner, "-input", str(path)], text=True, capture_output=True,
+                                    env=dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software"),
+                                    timeout=15)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertNotIn("Binding loop", output)

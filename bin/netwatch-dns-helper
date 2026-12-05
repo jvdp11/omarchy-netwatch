@@ -1,0 +1,188 @@
+#!/usr/bin/python3 -I
+"""DNS name collector for jvdp.netwatch (runs as a system service).
+
+Follows systemd-resolved's stream of completed lookups (`resolvectl monitor`,
+which needs root) and keeps only "IP address -> name that was looked up", so
+the netwatch panel can show teams.microsoft.com instead of 52.112.x.x.
+
+It reads, it doesn't change anything: no network access, no disk writes outside
+/run/omarchy-netwatch/dns.json (memory-backed, gone at reboot). Entries expire
+after 24 hours. Installed and sandboxed by netwatch-install-helpers.
+"""
+
+import ipaddress
+import json
+import os
+import re
+import selectors
+import shutil
+import subprocess
+import sys
+import time
+
+OUT = os.environ.get("NETWATCH_DNS_FILE", "/run/omarchy-netwatch/dns.json")
+SAFE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+TTL = 24 * 3600
+MAX_ENTRIES = 50000
+FLUSH_EVERY = 2.0
+HEARTBEAT_EVERY = 300.0
+MAX_LINE = 65536
+MAX_CACHE_BYTES = 32 * 1024 * 1024
+DNS_NAME = re.compile(r"[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63})*")
+DISCARD_V6 = ipaddress.ip_network("100::/64")
+
+
+def to_ip(value):
+    """Address from a resource record: byte list ([93,184,216,34]) or string."""
+    try:
+        if isinstance(value, list) and len(value) in (4, 16) and all(type(b) is int and 0 <= b <= 255 for b in value):
+            return str(ipaddress.ip_address(bytes(value)))
+        if isinstance(value, str):
+            return str(ipaddress.ip_address(value))
+    except ValueError:
+        pass
+    return None
+
+
+def addresses(node):
+    """All A/AAAA addresses anywhere in a monitor record."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "address":
+                ip = to_ip(value)
+                if ip:
+                    yield ip
+            else:
+                yield from addresses(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from addresses(item)
+
+
+def question_name(rec):
+    for key in ("question", "collectedQuestions"):
+        qs = rec.get(key)
+        if isinstance(qs, list):
+            for q in qs:
+                name = q.get("name") if isinstance(q, dict) else None
+                if isinstance(name, str):
+                    clean = "".join(c for c in name if c.isprintable()).rstrip(".").lower()
+                    if len(clean) <= 253 and DNS_NAME.fullmatch(clean):
+                        return clean
+    return None
+
+
+def blocked_addr(ip):
+    """Answers from a Netwatch block (/etc/hosts) or loopback: not a real remote address."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return True
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return a.is_loopback or a.is_unspecified or (a.version == 6 and a in DISCARD_V6)
+
+
+def write(ips):
+    tmp = OUT + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"updated": time.time(), "ips": ips}, f, separators=(",", ":"))
+    os.replace(tmp, OUT)
+
+
+def flush(ips, now):
+    cutoff = now - TTL
+    ips = {k: v for k, v in ips.items() if v.get("ts", 0) >= cutoff}
+    if len(ips) > MAX_ENTRIES:
+        ips = dict(sorted(ips.items(), key=lambda kv: kv[1]["ts"])[-MAX_ENTRIES:])
+    write(ips)
+    return ips
+
+
+def process_line(line, ips, now):
+    try:
+        rec = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(rec, dict):
+        return False
+    try:
+        name = question_name(rec)
+    except (AttributeError, TypeError, KeyError, IndexError):
+        return False
+    changed = False
+    if name:
+        try:
+            found = set(addresses(rec.get("answer", rec)))
+        except RecursionError:
+            return False
+        for ip in found:
+            if not blocked_addr(ip):
+                ips[ip] = {"name": name, "ts": round(now)}
+                changed = True
+    return changed
+
+
+def main():
+    ips = {}
+    try:
+        with open(OUT) as f:  # survive a service restart
+            raw = f.read(MAX_CACHE_BYTES + 1)
+            ips = json.loads(raw).get("ips", {}) if len(raw) <= MAX_CACHE_BYTES else {}
+        if not isinstance(ips, dict):
+            ips = {}
+        ips = {k: v for k, v in ips.items()
+               if to_ip(k) == k and not blocked_addr(k) and isinstance(v, dict)
+               and isinstance(v.get("name"), str) and len(v["name"]) <= 253 and DNS_NAME.fullmatch(v["name"])
+               and type(v.get("ts")) in (int, float) and 0 <= v["ts"] <= time.time() + 1}
+    except (OSError, ValueError, AttributeError, RecursionError):
+        ips = {}
+
+    now = time.time()
+    ips = flush(ips, now)  # create/refresh on startup so the collector knows we are alive
+    dirty, last_flush = False, now
+
+    resolvectl = shutil.which("resolvectl", path=SAFE_PATH) or "/usr/bin/resolvectl"
+    proc = subprocess.Popen([resolvectl, "monitor", "--json=short"],
+                            stdout=subprocess.PIPE, bufsize=0)
+    fd = proc.stdout.fileno()
+    sel = selectors.DefaultSelector()
+    sel.register(fd, selectors.EVENT_READ)
+    buf = b""
+    dropping = False
+    try:
+        while True:
+            now = time.time()
+            if dirty:
+                wait = max(0.0, FLUSH_EVERY - (now - last_flush))
+            else:
+                wait = max(0.0, HEARTBEAT_EVERY - (now - last_flush))
+            ready = sel.select(timeout=wait)
+            if ready:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                if dropping:
+                    _, sep, chunk = chunk.partition(b"\n")
+                    dropping = not sep
+                buf += chunk
+                now = time.time()
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    if len(raw) <= MAX_LINE and process_line(raw.decode("utf-8", "replace"), ips, now):
+                        dirty = True
+                if len(buf) > MAX_LINE:
+                    buf, dropping = b"", True  # discard until the end of that same record
+            now = time.time()
+            if (dirty and now - last_flush >= FLUSH_EVERY) or (now - last_flush >= HEARTBEAT_EVERY):
+                ips = flush(ips, now)
+                dirty, last_flush = False, now
+    finally:
+        sel.close()
+        if dirty:
+            flush(ips, time.time())
+    return proc.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

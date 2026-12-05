@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Read the netwatch connection log for the Log tab.
+
+    netwatch-query [--since SECONDS] [--app NAME] [--search TEXT] [--limit N]
+                   [--destination-kind domain|org|ip --destination VALUE]
+    netwatch-query --filters-stdin [--since SECONDS] [--limit N]
+    netwatch-query --blocked [--domain DOMAIN] [--since SECONDS]
+
+For --filters-stdin, send one UTF-8 JSON line with the string fields app, search,
+kind, and value (empty strings for no filter), then close stdin. Max 32 KiB total.
+
+Prints JSON: per-app and per-destination totals for connections active in the
+period, destinations first seen in the period, and the most recent connections.
+Destination scope matches the live label (domain, else org, else IP); first-seen
+results are empty in that mode because the collector tracks them per site.
+Totals are what each connection transferred over its whole life (TCP only), so
+a long connection that started before the period counts fully.
+"""
+
+import argparse
+import json
+import math
+import os
+import select
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+DB = Path.home() / ".local/state/omarchy-netwatch/netwatch.db"
+QUERY_SECONDS = 5
+MAX_TEXT = 1024
+MAX_FILTER_BYTES = 32 * 1024
+# Selected only by the validated kind; values always remain bound parameters.
+DESTINATION_WHERE = {
+    "domain": "domain = ?",
+    "org": "nullif(domain,'') IS NULL AND org = ?",
+    "ip": "nullif(domain,'') IS NULL AND nullif(org,'') IS NULL AND ip = ?",
+}
+
+
+def bounded_text(value):
+    if len(value) > MAX_TEXT:
+        raise argparse.ArgumentTypeError(f"must be at most {MAX_TEXT} characters")
+    return value
+
+
+def read_filters():
+    # Require EOF as well as a newline: never silently ignore a second request.
+    fd = sys.stdin.fileno()
+    deadline = time.monotonic() + QUERY_SECONDS
+    data = bytearray()
+    while len(data) <= MAX_FILTER_BYTES:
+        if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise ValueError
+        chunk = os.read(fd, MAX_FILTER_BYTES + 1 - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    if len(data) > MAX_FILTER_BYTES or not data.endswith(b"\n") or data.count(b"\n") != 1:
+        raise ValueError
+
+    def filter_object(pairs):
+        fields = dict(pairs)
+        if len(pairs) != 4 or fields.keys() != {"app", "search", "kind", "value"}:
+            raise ValueError
+        for value in fields.values():
+            if not isinstance(value, str) or "\0" in value:
+                raise ValueError
+            bounded_text(value).encode("utf-8")  # Reject unpaired Unicode surrogates.
+        return fields
+
+    fields = json.loads(data.decode("utf-8"), object_pairs_hook=filter_object)
+    if not isinstance(fields, dict):
+        raise ValueError
+    return fields
+
+
+def esc_like(text):
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--since", type=float, default=86400, help="period in seconds (default 24 h)")
+    ap.add_argument("--app", type=bounded_text)
+    ap.add_argument("--search", type=bounded_text)
+    ap.add_argument("--limit", type=int, default=300)
+    ap.add_argument("--filters-stdin", action="store_true", help="read private history filters from stdin")
+    ap.add_argument("--blocked", action="store_true", help="attempts to reach blocked domains")
+    ap.add_argument("--domain", type=bounded_text, help="with --blocked: one domain's details")
+    ap.add_argument("--destination-kind", type=bounded_text, choices=DESTINATION_WHERE)
+    ap.add_argument("--destination", type=bounded_text, help="exact live-group label (requires --destination-kind)")
+    args = ap.parse_args()
+    if args.filters_stdin:
+        if args.blocked or any(v is not None for v in (args.app, args.search, args.domain,
+                                                        args.destination_kind, args.destination)):
+            ap.error("--filters-stdin cannot be combined with command-line filters or --blocked")
+        try:
+            fields = read_filters()
+        except (OSError, ValueError, RecursionError, argparse.ArgumentTypeError):
+            ap.error("invalid stdin filters")
+        args.app, args.search = fields["app"], fields["search"]
+        args.destination_kind, args.destination = fields["kind"] or None, fields["value"] or None
+    kind = args.destination_kind
+    if not ((kind is None and args.destination is None) or (kind in DESTINATION_WHERE and args.destination)):
+        ap.error("invalid stdin filters" if args.filters_stdin else
+                 "--destination-kind and a nonempty --destination must be supplied together")
+    if kind and args.blocked:
+        ap.error("destination scope cannot be used with --blocked")
+    if not math.isfinite(args.since):
+        ap.error("--since must be finite")
+
+    limit = max(1, min(args.limit, 2000))
+    since_span = max(60.0, args.since)
+
+    try:
+        DB.stat()
+        db = sqlite3.connect(f"{DB.resolve().as_uri()}?mode=ro", uri=True, timeout=QUERY_SECONDS)
+    except FileNotFoundError:
+        print(json.dumps({"ok": False, "code": "missing", "error": "no log yet"}))
+        return 0
+    except (OSError, sqlite3.Error) as e:
+        print(json.dumps({"ok": False, "code": "query_failed", "error": f"could not open log: {e}"[:256]}))
+        return 1
+
+    try:
+        db.row_factory = sqlite3.Row
+        deadline = time.monotonic() + QUERY_SECONDS
+        db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+        db.execute("BEGIN")  # One read snapshot for the summaries and recent list.
+        now = time.time()
+        since = now - since_span
+
+        if args.blocked:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='blocked'").fetchone():
+                print(json.dumps({"ok": True, "domains": {}, "recent": [], "apps": []}))
+                return 0
+            domains = {}
+            for r in db.execute("SELECT domain, count(*) n, max(t) last FROM blocked WHERE t >= ? GROUP BY domain", (since,)):
+                domains[r["domain"]] = {"attempts": r["n"], "last": r["last"]}
+            w, p = "t >= ?", [since]
+            if args.domain:
+                w += " AND domain = ?"
+                p.append(args.domain)
+            apps = [dict(r) for r in db.execute(
+                f"SELECT app, count(*) n, max(t) last, group_concat(DISTINCT port) ports FROM blocked WHERE {w} "
+                "GROUP BY app ORDER BY n DESC LIMIT 30", p)]
+            recent = [dict(r) for r in db.execute(
+                f"SELECT t, domain, app, port, pid FROM blocked WHERE {w} ORDER BY t DESC LIMIT ?", p + [limit])]
+            print(json.dumps({"ok": True, "since": since, "domain": args.domain or "", "domains": domains,
+                              "apps": apps, "recent": recent}, separators=(",", ":"), allow_nan=False))
+            return 0
+
+        where, params = ["last >= ?"], [since]
+        if args.app:
+            where.append("app = ?")
+            params.append(args.app)
+        if kind:
+            where.append(DESTINATION_WHERE[kind])
+            params.append(args.destination)
+        if args.search:
+            q = f"%{esc_like(args.search.lower())}%"
+            where.append("(lower(app) LIKE ? ESCAPE '\\' OR lower(coalesce(domain,'')) LIKE ? ESCAPE '\\' "
+                         "OR lower(coalesce(org,'')) LIKE ? ESCAPE '\\' OR lower(coalesce(cc,'')) LIKE ? ESCAPE '\\' "
+                         "OR ip LIKE ? ESCAPE '\\' OR port LIKE ? ESCAPE '\\' OR lower(coalesce(city,'')) LIKE ? ESCAPE '\\')")
+            params += [q] * 7
+        w = " AND ".join(where)
+
+        def rows(sql, p=()):
+            return [dict(r) for r in db.execute(sql, p)]
+
+        dest = kind if kind else "coalesce(site, org, ip)"
+        apps = rows(f"""SELECT app, sum(rx) rx, sum(tx) tx, count(*) flows, count(DISTINCT {dest}) dests
+                        FROM flows WHERE {w} GROUP BY app ORDER BY sum(rx)+sum(tx) DESC LIMIT 50""", params)
+        dests = rows(f"""SELECT {dest} dest, max(org) org, max(cc) cc, sum(rx) rx, sum(tx) tx,
+                                count(*) flows, group_concat(DISTINCT app) apps
+                         FROM flows WHERE {w} GROUP BY dest ORDER BY sum(rx)+sum(tx) DESC LIMIT 50""", params)
+        recent = rows(f"""SELECT cast(id AS TEXT) id, app, proto, ip, port, domain, site, org, asn, cc, city, first, last, rx, tx
+                          FROM flows WHERE {w} ORDER BY last DESC, first DESC, flows.id DESC LIMIT ?""", params + [limit])
+
+        new = []
+        if not kind:  # pairs are per site, not per live destination group.
+            pw, pp = ["first >= ?"], [since]
+            if args.app:
+                pw.append("app = ?")
+                pp.append(args.app)
+            if args.search:
+                q = f"%{esc_like(args.search.lower())}%"
+                pw.append("(lower(app) LIKE ? ESCAPE '\\' OR lower(dest) LIKE ? ESCAPE '\\' "
+                          "OR lower(coalesce(org,'')) LIKE ? ESCAPE '\\' OR lower(coalesce(cc,'')) LIKE ? ESCAPE '\\')")
+                pp += [q] * 4
+            new = rows(f"""SELECT app, dest, domain, org, cc, first, last, flows, rx, tx FROM pairs
+                           WHERE {' AND '.join(pw)} ORDER BY first DESC LIMIT 100""", pp)
+
+        meta = {r["k"]: r["v"] for r in rows("SELECT k, v FROM meta")}
+        total = rows("SELECT count(*) n, min(first) oldest FROM flows")[0]
+        print(json.dumps({
+            "ok": True, "now": now, "since": since,
+            "learnUntil": float(meta.get("learn_until", 0)),
+            "logFlows": total["n"], "logOldest": total["oldest"],
+            "apps": apps, "dests": dests, "new": new, "recent": recent,
+        }, separators=(",", ":"), allow_nan=False))
+        return 0
+    except (sqlite3.Error, TypeError, ValueError) as e:
+        print(json.dumps({"ok": False, "code": "query_failed", "error": f"log query failed: {e}"[:256]}))
+        return 1
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

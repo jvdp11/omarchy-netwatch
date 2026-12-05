@@ -1,0 +1,37 @@
+#!/bin/bash
+# What Netwatch's notification buttons run: open the panel on something, or act on it.
+#   netwatch-open log|connections|security|block|mute [destination] [app] [site]
+# The last three come from the notification (--with), each as one argument.
+
+verb=${1:-}
+dest=${2:-}
+app=${3:-}
+site=${4:-}
+
+ipc() { omarchy-shell jvdp.netwatch "$@" >/dev/null 2>&1; }
+
+case $verb in
+log)
+  ipc openLog "$dest" "$app"
+  ;;
+connections)
+  ipc showTab connections
+  ipc selectApp "$app"
+  ;;
+security) ipc showTab security ;;
+blocked) ipc showTab blocked ;;
+block)
+  [[ -n $site ]] && ipc block "$site"
+  exit 0
+  ;;
+mute)
+  [[ -n $app ]] && ipc muteApp "$app"
+  exit 0
+  ;;
+*)
+  echo "Usage: netwatch-open log|connections|security|blocked|block|mute [destination] [app] [site]" >&2
+  exit 2
+  ;;
+esac
+
+omarchy-shell jvdp.netwatch.panel open >/dev/null 2>&1

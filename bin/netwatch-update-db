@@ -1,0 +1,62 @@
+#!/bin/bash
+# Download/refresh the offline IP databases used by netwatch-collect:
+#
+#   dbip-asn-lite.mmdb    IP -> network owner (vendor)          ~ 5 MB download
+#   dbip-city-lite.mmdb   IP -> city, country, coordinates      ~ 60 MB download
+#
+# From DB-IP (https://db-ip.com), "IP to ASN Lite" and "IP to City Lite",
+# licensed CC BY 4.0. Released monthly; run this again to update (the plugin
+# offers it when the files are older than ~5 weeks).
+#
+#   netwatch-update-db [--force]
+
+set -euo pipefail
+
+DIR="$HOME/.local/share/omarchy-netwatch"
+mkdir -p "$DIR"
+
+CURRENT_TMP=""
+cleanup() { rm -f "${CURRENT_TMP:-}"; }
+trap cleanup EXIT INT TERM
+
+fresh() {  # younger than 28 days
+  [[ -f $1 ]] && (($(date +%s) - $(stat -c %Y "$1") < 28 * 86400))
+}
+
+valid_mmdb() {
+  # Every MaxMind DB ends with a metadata section starting with \xab\xcd\xefMaxMind.com.
+  [[ -s $1 ]] && tail -c 131072 "$1" | LC_ALL=C grep -ao $'\xab\xcd\xefMaxMind.com' >/dev/null
+}
+
+fetch() {
+  local kind=$1 out="$DIR/dbip-$1-lite.mmdb" month
+  if [[ ${FORCE:-} != 1 ]] && fresh "$out"; then
+    echo "dbip-$kind-lite: up to date"
+    return
+  fi
+  CURRENT_TMP=$(mktemp "$DIR/.dbip-$kind.XXXXXX")
+  # This month's file appears in the first days of the month; else take last month's.
+  for month in "$(date +%Y-%m)" "$(date -d "$(date +%Y-%m-15) -1 month" +%Y-%m)"; do
+    echo "dbip-$kind-lite: downloading $month..."
+    # Fixed HTTPS source, bounded time, at most 300 MB down and 1 GB unpacked:
+    # the city database is ~130 MB unpacked, and nothing here should fill the disk.
+    if curl --disable -fsSL --max-redirs 0 --retry 2 --connect-timeout 15 --max-time 300 \
+      --proto '=https' --max-filesize 300000000 \
+      "https://download.db-ip.com/free/dbip-$kind-lite-$month.mmdb.gz" | gunzip | head -c 1000000001 >"$CURRENT_TMP" &&
+      (($(stat -c %s "$CURRENT_TMP") <= 1000000000)) && valid_mmdb "$CURRENT_TMP"; then
+      mv "$CURRENT_TMP" "$out"
+      CURRENT_TMP=""
+      echo "dbip-$kind-lite: installed ($month)"
+      return
+    fi
+  done
+  rm -f "$CURRENT_TMP"
+  CURRENT_TMP=""
+  echo "dbip-$kind-lite: download failed" >&2
+  return 1
+}
+
+[[ ${1:-} == --force ]] && FORCE=1
+fetch asn
+fetch city
+echo "Restart the collector to pick them up: omarchy-shell jvdp.netwatch restart"

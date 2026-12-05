@@ -1,0 +1,1079 @@
+#!/usr/bin/env python3
+"""Network monitor backend for the jvdp.netwatch Omarchy plugin.
+
+    netwatch-collect [--interval 2] [--hide-lan] [--once]
+
+Every INTERVAL seconds prints one JSON line on stdout with:
+
+  - total download/upload speed of the physical interfaces, today's totals,
+    a short history (one sample per tick) and a 24 h history (per minute);
+  - active connections (from `ss`): app, remote address and port, speed and
+    bytes (TCP only; UDP/QUIC has no per-socket counters);
+  - per connection: domain (from the DNS helper, else reverse DNS), vendor
+    (ASN organisation) and location (city, country, lat/lon), looked up in
+    the offline DB-IP Lite databases (see netwatch-update-db);
+  - the same traffic grouped per app; the panel groups connections by place.
+
+Runs as you; nothing leaves the machine except optional reverse-DNS lookups.
+"""
+
+import argparse
+import concurrent.futures
+import ipaddress
+import json
+import os
+import re
+import socket
+import queue
+import sqlite3
+import struct
+import subprocess
+import tempfile
+import threading
+import sys
+import time
+import urllib.parse
+from collections import OrderedDict, deque
+from pathlib import Path
+
+HOME = Path.home()
+DB_DIR = HOME / ".local/share/omarchy-netwatch"
+STATE_DIR = HOME / ".local/state/omarchy-netwatch"
+DNS_FILE = Path("/run/omarchy-netwatch/dns.json")
+DNS_MAX_BYTES = 32 * 1024 * 1024
+STATE_MAX_BYTES = 4 * 1024 * 1024
+DNS_TTL = 24 * 3600
+RECENT_SAMPLES = 150          # short history: 150 ticks (5 min at 2 s)
+TENS = 1440                   # medium history: 4 h in 10-second buckets
+MINUTES = 1440                # long history: 24 h per minute
+LOG_FLUSH = 10                # seconds between writes to the connection log
+LOG_PENDING_LIMIT = 8192      # bound retained observations during a busy or failed flush
+LOG_KEEP_DAYS = 30            # connection log retention
+LEARN_HOURS = 24              # no "new destination" alerts while learning
+PAIR_SETTLE = 30              # seconds before a nameless connection counts as a destination
+SINK_PORT = 47777             # blocked domains' connections are redirected here (netwatch-block)
+BLOCKLIST = Path("/etc/omarchy-netwatch/blocklist.json")
+UPLOAD_WINDOW = 600           # an app's upload is added up over this many seconds
+UPLOAD_FACTOR = 3             # an alert needs this many times the app's own record
+UPLOAD_COOLDOWN = 3600        # at most one upload alert per app in this many seconds
+UPLOAD_LEARN_HOURS = 24       # records only, no alerts, for the first day
+
+try:
+    import maxminddb  # python-maxminddb
+except ImportError:
+    maxminddb = None
+
+
+# ------------------------------------------------------------------ helpers
+
+def tidy(text, limit=64):
+    """A name from outside (process, DNS) as plain printable text of a sane length."""
+    return "".join(c for c in str(text) if c.isprintable()).strip()[:limit]
+
+
+def mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def bounded_number(value, low, high):
+    return type(value) in (int, float) and low <= value <= high
+
+
+class LRU(OrderedDict):
+    def __init__(self, size):
+        super().__init__()
+        self.size = size
+
+    def put(self, key, value):
+        self[key] = value
+        self.move_to_end(key)
+        if len(self) > self.size:
+            self.popitem(last=False)
+        return value
+
+
+def is_local(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return True
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return a.is_private or a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified
+
+
+def is_loopback(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return a.is_loopback
+
+
+def split_addr(addr):
+    """'1.2.3.4:443' / '[2a00::1]:443' / '10.0.0.1%wlan0:53' -> (ip, port)."""
+    host, _, port = addr.rpartition(":")
+    host = host.strip("[]").split("%")[0]
+    if host.startswith("::ffff:") and "." in host:
+        host = host[7:]
+    return host, port
+
+
+def site_of(domain):
+    """Registrable part of a domain, roughly: teams.microsoft.com -> microsoft.com."""
+    if not domain or re.fullmatch(r"[\d.:a-f]+", domain):
+        return None
+    parts = domain.rstrip(".").split(".")
+    if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "ac", "gov", "edu") and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+# ------------------------------------------------------------- enrichment
+
+class Enricher:
+    def __init__(self):
+        self.geo = self._open("dbip-city-lite.mmdb")
+        self.asn = self._open("dbip-asn-lite.mmdb")
+        self.cache = LRU(20000)
+        self.rdns = LRU(20000)
+        self.rdns_pending = {}
+        self.reverse = True          # ask the resolver for names the DNS helper did not give
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        self.dns = {}
+        self.dns_mtime = 0
+        self.dns_status = "missing"
+
+    @staticmethod
+    def _open(name):
+        path = DB_DIR / name
+        if maxminddb is None or not path.exists():
+            return None
+        try:
+            return maxminddb.open_database(str(path))
+        except Exception:  # noqa: BLE001 - a broken file just means no data
+            return None
+
+    def db_status(self):
+        if maxminddb is None:
+            return "no-module"
+        if not self.geo or not self.asn:
+            return "missing"
+        return "ok"
+
+    def reload_dns(self):
+        try:
+            st = DNS_FILE.stat()
+        except OSError:
+            self.dns, self.dns_mtime, self.dns_status = {}, 0, "missing"
+            return
+        if st.st_mtime_ns != self.dns_mtime:
+            try:
+                with DNS_FILE.open("rb") as f:
+                    raw = f.read(DNS_MAX_BYTES + 1)
+                data = mapping(json.loads(raw)) if len(raw) <= DNS_MAX_BYTES else {}
+                self.dns = data.get("ips") if isinstance(data.get("ips"), dict) else None
+            except (OSError, ValueError, RecursionError):
+                self.dns = None
+            self.dns_mtime = st.st_mtime_ns
+        age = time.time() - st.st_mtime
+        self.dns_status = "ok" if self.dns is not None and 0 <= age < 900 else "stale"
+
+    def domain(self, ip):
+        entry = mapping((self.dns or {}).get(ip))
+        now = time.time()
+        if (isinstance(entry.get("name"), str) and bounded_number(entry.get("ts"), now - DNS_TTL, now + 1)
+                and (name := tidy(entry["name"], 253))):
+            return name, "dns"
+        if ip in self.rdns:
+            return self.rdns[ip], "rdns"
+        if self.reverse and ip not in self.rdns_pending and len(self.rdns_pending) < 64:
+            self.rdns_pending[ip] = self.pool.submit(self._reverse, ip)
+        return None, None
+
+    @staticmethod
+    def _reverse(ip):
+        try:
+            return tidy(socket.gethostbyaddr(ip)[0], 253) or None
+        except (OSError, UnicodeError):
+            return None
+
+    def collect_rdns(self):
+        for ip, fut in list(self.rdns_pending.items()):
+            if fut.done():
+                self.rdns.put(ip, fut.result())
+                del self.rdns_pending[ip]
+
+    def lookup(self, ip):
+        if ip in self.cache:
+            return self.cache[ip]
+        info = {}
+        if is_local(ip):
+            info = {"org": "Local network"}
+        else:
+            try:
+                g = self.geo.get(ip) if self.geo else None
+                a = self.asn.get(ip) if self.asn else None
+            except Exception:  # noqa: BLE001 - a damaged database must not stop the collector
+                g = a = None
+            g = g if isinstance(g, dict) else None
+            a = a if isinstance(a, dict) else None
+            if g:
+                loc = mapping(g.get("location"))
+                city, country = mapping(g.get("city")), mapping(g.get("country"))
+                lat, lon = loc.get("latitude"), loc.get("longitude")
+                info.update({
+                    "city": tidy(mapping(city.get("names")).get("en") or "", 160) or None,
+                    "cc": tidy(country.get("iso_code") or "", 2) or None,
+                    "country": tidy(mapping(country.get("names")).get("en") or "", 160) or None,
+                    "lat": lat if bounded_number(lat, -90, 90) else None,
+                    "lon": lon if bounded_number(lon, -180, 180) else None,
+                })
+            if a:
+                asn = a.get("autonomous_system_number")
+                info.update({"asn": asn if type(asn) is int and 0 <= asn <= 2**32 - 1 else None,
+                             "org": tidy(a.get("autonomous_system_organization") or "", 200) or None})
+        return self.cache.put(ip, info)
+
+
+# ------------------------------------------------------------- app names
+
+def app_host(line):
+    match = re.search(r"(?:^|\s)--app=(https?://[^\s]{1,2048})(?=\s|$)", line)
+    if not match:
+        return None
+    try:
+        host = urllib.parse.urlsplit(match.group(1)).hostname
+    except ValueError:
+        return None
+    if host and (re.fullmatch(r"[a-z0-9._-]{1,253}", host) or ":" in host):
+        return tidy(re.sub(r"^(web|app|www)\.", "", host))
+    return None
+
+
+def script_arg(exe, args):
+    """Only take a positional script. Interpreter code/options aren't app labels."""
+    for i, arg in enumerate(args[1:], 1):
+        if arg == "--":
+            # Treat what follows as exact stdin/path words, not flags.
+            return args[i + 1] if i + 1 < len(args) and args[i + 1] != "-" else None
+        if arg == "-":
+            return None
+        if not arg.startswith("-"):
+            return arg
+        harmless = {"-B", "-E", "-I", "-O", "-OO", "-P", "-S", "-s", "-u"} if exe.startswith("python") else set()
+        if arg not in harmless:
+            return None  # may consume data or select code instead of a script
+    return None
+
+
+class Apps:
+    """Friendly app names: the executable, web apps, and Teams profiles."""
+
+    NICE = {"zen-bin": "Zen", "zen": "Zen", "firefox": "Firefox", "chromium": "Chromium",
+            "chrome": "Chrome", "teams-for-linux": "Teams", "slack": "Slack", "Telegram": "Telegram",
+            "spotify": "Spotify", "1password": "1Password", "thunderbird": "Thunderbird"}
+    WEB_APP = re.compile(r"(?:chromium|chrome|google-chrome|brave|vivaldi|microsoft-edge|msedge|opera|firefox|zen)(?:[-_]\w+)*")
+
+    def __init__(self):
+        self.cache = LRU(2000)
+
+    @staticmethod
+    def _args(pid):
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read(8192)
+        parts = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+        # Electron/Chromium children rewrite argv into one space-separated string.
+        if len(parts) == 1 and " --" in parts[0]:
+            return parts[0].split(" "), True
+        return parts, False
+
+    @staticmethod
+    def _parent(pid):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            return int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return 0
+
+    def name(self, pid, comm):
+        if not pid:
+            return comm or "system"
+        key = (pid, comm)
+        if key in self.cache:
+            return self.cache[key]
+        try:
+            exe_path = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            exe = os.path.basename(exe_path)
+        except OSError:
+            exe_path = None
+            exe = None
+        is_web = bool(exe and self.WEB_APP.fullmatch(exe))
+        is_teams = exe == "teams-for-linux"
+        try:
+            args, flattened = self._args(pid)
+            if exe in ("node", "python", "python3", "bun", "deno") and len(args) > 1:
+                script = script_arg(exe, args) if not flattened else None
+                if script:
+                    script = script.rstrip("/")
+                    base = os.path.basename(script)
+                    # index.js / main.py say nothing; the folder does, skipping generic
+                    # ones (mise installs e.g. cursor-agent/latest/dist-package/index.js).
+                    if base.split(".")[0] in ("index", "main", "cli", "app", "server"):
+                        generic = {"dist-package", "dist", "lib", "build", "out", "src", "bin", "latest", "current"}
+                        parts = [x for x in os.path.dirname(script).split("/") if x]
+                        while parts and (parts[-1] in generic or re.fullmatch(r"v?\d[\w.+-]*", parts[-1])):
+                            parts.pop()
+                        base = parts[-1] if parts else base
+                    exe = base
+        except OSError:
+            pass
+        name = self.NICE.get(exe, exe or comm)
+        if not (is_web or is_teams):
+            return self.cache.put(key, tidy(name) or "unknown")
+
+        # Web apps (--app=URL) and Teams profiles (--appTitle=) are only in the
+        # app's main process: walk up a few parents with the same executable.
+        node = pid
+        for step in range(6):
+            if step > 0 and exe_path:
+                try:
+                    parent_exe = os.readlink(f"/proc/{node}/exe").removesuffix(" (deleted)")
+                except OSError:
+                    break
+                if parent_exe != exe_path:
+                    break
+            try:
+                # Works on both intact (NUL-separated) and rewritten (one string)
+                # argv: a value runs until the next " --option".
+                # Only the start is read: a process chooses its own command line,
+                # and it may be megabytes long.
+                with open(f"/proc/{node}/cmdline", "rb") as f:
+                    line = " ".join(f.read(4096).decode(errors="replace").split("\0"))
+            except OSError:
+                break
+            at = line.find("--appTitle=")
+            if is_teams and at >= 0:
+                title = tidy(line[at + len("--appTitle="):].split(" --")[0], 48)
+                if title:
+                    return self.cache.put(key, f"Teams · {title}")
+            host = app_host(line) if is_web else None
+            if host:
+                return self.cache.put(key, host)
+            node = self._parent(node)
+            if node <= 1:
+                break
+        return self.cache.put(key, tidy(name) or "unknown")
+
+
+# ------------------------------------------------------------- sources
+
+SOCK_RE = re.compile(r'users:\(\("(.*?)",pid=(\d+),fd=\d+\)(?=\)|,\(")')
+SOCK_LAST_RE = re.compile(r'users:\(\("(.*)",pid=(\d+),fd=\d+\)\)')   # a name with quotes in it
+
+
+def socket_owner(line):
+    """(comm, pid) of the process ss names for a socket, or (None, None).
+
+    A process picks its own name, quotes and ",pid=" included, so what ss prints
+    is checked against /proc: a pid whose real name isn't the one printed is not
+    taken, or one program could pass its traffic off as another's. We try the
+    greedy full-span match first so a crafted name cannot hijack a real or
+    missing pid earlier in the line, and fall back to an unreadable pid only
+    after no candidate verifies against /proc."""
+    fallback = None
+    for pattern in (SOCK_LAST_RE, SOCK_RE):
+        m = pattern.search(line)
+        if not m:
+            continue
+        comm, pid = m.group(1), int(m.group(2))
+        try:
+            with open(f"/proc/{pid}/comm", "rb") as f:
+                real = f.read(64).decode(errors="replace").rstrip("\n")
+        except OSError:
+            if fallback is None and '),("' not in comm:
+                fallback = (tidy(comm, 32) or None, pid)
+            continue
+        if real == comm:
+            return comm, pid
+    if fallback is not None:
+        return fallback
+    return ("unknown", None) if "users:((" in line else (None, None)
+BYTES_RE = re.compile(r"bytes_(sent|received):(\d+)")
+
+
+def read_sockets():
+    try:
+        out = subprocess.run(["ss", "-tunipH", "state", "established"],
+                             capture_output=True, text=True, timeout=10, errors="replace", check=True).stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"netwatch-collect: ss failed: {e}", file=sys.stderr)
+        return None
+    socks, cur = [], None
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            parts = line.split()
+            if len(parts) < 5:
+                cur = None
+                continue
+            comm, pid = socket_owner(line)
+            lip, lport = split_addr(parts[3])
+            rip, rport = split_addr(parts[4])
+            cur = {"proto": parts[0], "lip": lip, "lport": lport, "rip": rip, "rport": rport,
+                   "comm": comm, "pid": pid,
+                   "sent": None, "recv": None}
+            socks.append(cur)
+        elif cur is not None:
+            for kind, val in BYTES_RE.findall(line):
+                cur["sent" if kind == "sent" else "recv"] = int(val)
+    for s in socks:
+        # ss leaves out a counter that is zero: a one-way TCP socket shows only one of them.
+        if s["proto"].startswith("tcp") and (s["sent"] is not None or s["recv"] is not None):
+            s["sent"] = s["sent"] or 0
+            s["recv"] = s["recv"] or 0
+    return socks
+
+
+def write_json_atomic(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix="." + path.name + ".",
+                                     delete=False, encoding="utf-8") as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(payload, f)
+            f.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def physical_interfaces():
+    return sorted(p.name for p in Path("/sys/class/net").iterdir() if (p / "device").exists())
+
+
+def read_counters(ifaces):
+    rx = tx = 0
+    for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+        name, data = line.split(":", 1)
+        if name.strip() in ifaces:
+            f = data.split()
+            rx += int(f[0])
+            tx += int(f[8])
+    return rx, tx
+
+
+# ------------------------------------------------------------- history
+
+class History:
+    def __init__(self):
+        self.path = STATE_DIR / "history.json"
+        self.recent_rx, self.recent_tx = [], []
+        self.min_rx, self.min_tx = [0.0] * MINUTES, [0.0] * MINUTES
+        self.minute = int(time.time() // 60)
+        self.acc_rx = self.acc_tx = 0.0
+        self.acc_n = 0
+        self.ten_rx, self.ten_tx = [0.0] * TENS, [0.0] * TENS
+        self.ten = int(time.time() // 10)
+        self.acc10_rx = self.acc10_tx = 0.0
+        self.acc10_n = 0
+        self.day = time.strftime("%Y-%m-%d")
+        self.today_rx = self.today_tx = 0
+        self._load()
+
+    def _load(self):
+        try:
+            with self.path.open("rb") as f:
+                body = f.read(1024 * 1024 + 1)
+            d = json.loads(body) if len(body) <= 1024 * 1024 else {}
+        except (OSError, ValueError, RecursionError):
+            return
+        # Somebody else's idea of this file must not stop the collector: all
+        # lists are numbers of the expected length, or the history starts empty.
+        lists = {"rx": MINUTES, "tx": MINUTES, "ten_rx": TENS, "ten_tx": TENS}
+        if not isinstance(d, dict) or not all(bounded_number(d.get(k, 0), 0, 1e30) for k in ("minute", "ten", "today_rx", "today_tx")):
+            return
+        for k, n in lists.items():
+            v = d.get(k)
+            if not (isinstance(v, list) and len(v) == n and all(bounded_number(x, 0, 1e30) for x in v)):
+                d[k] = []
+        gap = self.minute - int(d.get("minute", self.minute))
+        if 0 <= gap < MINUTES and len(d["rx"]) == MINUTES and len(d["tx"]) == MINUTES:
+            self.min_rx = (d["rx"] + [0.0] * gap)[gap:] if gap else d["rx"]
+            self.min_tx = (d["tx"] + [0.0] * gap)[gap:] if gap else d["tx"]
+        gap10 = self.ten - int(d.get("ten", self.ten))
+        if 0 <= gap10 < TENS and len(d["ten_rx"]) == TENS and len(d["ten_tx"]) == TENS:
+            self.ten_rx = (d["ten_rx"] + [0.0] * gap10)[gap10:] if gap10 else d["ten_rx"]
+            self.ten_tx = (d["ten_tx"] + [0.0] * gap10)[gap10:] if gap10 else d["ten_tx"]
+        if d.get("day") == self.day:
+            self.today_rx, self.today_tx = d.get("today_rx", 0), d.get("today_tx", 0)
+
+    def save(self):
+        write_json_atomic(self.path, {
+            "minute": self.minute, "rx": self.min_rx, "tx": self.min_tx, "day": self.day,
+            "ten": self.ten, "ten_rx": self.ten_rx, "ten_tx": self.ten_tx,
+            "today_rx": self.today_rx, "today_tx": self.today_tx})
+
+    def add(self, rx_rate, tx_rate, rx_bytes, tx_bytes):
+        """Returns (ten_rolled, minute_rolled): which bucketed histories changed."""
+        self.recent_rx = (self.recent_rx + [rx_rate])[-RECENT_SAMPLES:]
+        self.recent_tx = (self.recent_tx + [tx_rate])[-RECENT_SAMPLES:]
+        day = time.strftime("%Y-%m-%d")
+        if day != self.day:
+            self.day, self.today_rx, self.today_tx = day, 0, 0
+        self.today_rx += rx_bytes
+        self.today_tx += tx_bytes
+
+        ten = int(time.time() // 10)
+        ten_rolled = False
+        if ten > self.ten:
+            steps = min(ten - self.ten, TENS)
+            avg_rx = self.acc10_rx / self.acc10_n if self.acc10_n else 0.0
+            avg_tx = self.acc10_tx / self.acc10_n if self.acc10_n else 0.0
+            self.ten_rx = (self.ten_rx + [avg_rx] + [0.0] * (steps - 1))[-TENS:]
+            self.ten_tx = (self.ten_tx + [avg_tx] + [0.0] * (steps - 1))[-TENS:]
+            self.ten, self.acc10_rx, self.acc10_tx, self.acc10_n = ten, 0.0, 0.0, 0
+            ten_rolled = True
+        elif ten < self.ten:
+            self.ten = ten
+        self.acc10_rx += rx_rate
+        self.acc10_tx += tx_rate
+        self.acc10_n += 1
+
+        minute = int(time.time() // 60)
+        rolled = False
+        if minute > self.minute:
+            steps = min(minute - self.minute, MINUTES)
+            avg_rx = self.acc_rx / self.acc_n if self.acc_n else 0.0
+            avg_tx = self.acc_tx / self.acc_n if self.acc_n else 0.0
+            self.min_rx = (self.min_rx + [avg_rx] + [0.0] * (steps - 1))[-MINUTES:]
+            self.min_tx = (self.min_tx + [avg_tx] + [0.0] * (steps - 1))[-MINUTES:]
+            self.minute, self.acc_rx, self.acc_tx, self.acc_n = minute, 0.0, 0.0, 0
+            rolled = True
+            self.save()
+        elif minute < self.minute:
+            self.minute = minute
+        self.acc_rx += rx_rate
+        self.acc_tx += tx_rate
+        self.acc_n += 1
+        return ten_rolled, rolled
+
+
+
+class CommandReader:
+    """Simple commands from the shell on stdin, one per line (e.g. stop-learning)."""
+
+    def __init__(self):
+        self.buf = ""
+        try:
+            os.set_blocking(sys.stdin.fileno(), False)
+            self.ok = True
+        except (OSError, ValueError):
+            self.ok = False
+
+    def poll(self):
+        if not self.ok:
+            return []
+        try:
+            data = sys.stdin.read()
+        except (OSError, ValueError, TypeError):
+            return []
+        if not data:
+            return []
+        self.buf = (self.buf + data)[-4096:]
+        *lines, self.buf = self.buf.split("\n")
+        return [l.strip() for l in lines if l.strip()]
+
+
+# ------------------------------------------------------------- blocked attempts
+
+class Sink(threading.Thread):
+    """Receives connections to blocked domains (redirected by netwatch-block's
+    nftables rule), notes the original destination and the app, and resets the
+    connection right away so the app doesn't wait."""
+
+    SO_ORIGINAL_DST = 80
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.events = queue.Queue(maxsize=5000)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", SINK_PORT))
+        self.sock.listen(128)
+        self.recent = deque(maxlen=20)  # timestamps of the last process lookups
+
+    def run(self):
+        while True:
+            try:
+                conn, (_, peer_port) = self.sock.accept()
+            except OSError:
+                continue
+            tick = time.monotonic()
+            now = time.time()
+            try:
+                raw = conn.getsockopt(socket.SOL_IP, self.SO_ORIGINAL_DST, 16)
+                port, addr = struct.unpack_from("!2xH4s", raw)
+                sink = socket.inet_ntoa(addr)
+            except (OSError, struct.error):
+                sink, port = None, None
+            pid = comm = None
+            while self.recent and tick - self.recent[0] >= 1:
+                self.recent.popleft()
+            if sink and sink.startswith("127.77.") and len(self.recent) < self.recent.maxlen:
+                self.recent.append(tick)  # who is connecting (the client socket's local port)
+                try:
+                    out = subprocess.run(["ss", "-tnpH", "state", "all", f"sport = :{peer_port}"],
+                                         capture_output=True, text=True, timeout=2, errors="replace").stdout
+                    lines = [ln for ln in out.splitlines() if ln.strip()]
+                    needle = f"{sink}:{port}" if port is not None else f"{sink}:"
+                    match = next((ln for ln in lines if needle in ln),
+                                 next((ln for ln in lines if f"{sink}:" in ln), lines[0] if lines else ""))
+                    comm, pid = socket_owner(match)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            try:  # reset instead of a graceful close: the app gives up immediately
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                conn.close()
+            except OSError:
+                pass
+            if sink and sink.startswith("127.77."):  # only redirected (blocked) connections
+                try:
+                    self.events.put_nowait({"t": now, "sink": sink, "port": port, "pid": pid, "comm": comm})
+                except queue.Full:
+                    pass
+
+    def drain(self, limit=200):
+        out = []
+        for _ in range(limit):
+            try:
+                out.append(self.events.get_nowait())
+            except queue.Empty:
+                break
+        return out
+
+
+class Blocklist:
+    """sink address -> blocked domain, from netwatch-block's state file."""
+
+    def __init__(self):
+        self.mtime = 0
+        self.by_sink = {}
+
+    def domain(self, sink):
+        try:
+            st = BLOCKLIST.stat()
+            if st.st_mtime != self.mtime:
+                with BLOCKLIST.open("rb") as f:
+                    raw = f.read(STATE_MAX_BYTES + 1)
+                data = json.loads(raw) if len(raw) <= STATE_MAX_BYTES else {}
+                domains = data.get("domains") if isinstance(data, dict) else {}
+                self.by_sink = {e.get("sink"): d for d, e in domains.items()
+                                if isinstance(e, dict) and e.get("sink")} if isinstance(domains, dict) else {}
+                self.mtime = st.st_mtime
+        except (OSError, ValueError, RecursionError, AttributeError, TypeError):
+            self.by_sink, self.mtime = {}, 0
+        return self.by_sink.get(sink)
+
+
+# ------------------------------------------------------------- connection log
+
+class Log:
+    """SQLite log of connections (flows) and of every app -> destination pair
+    ever seen, for the Log tab and "first time this app talks to ..." alerts.
+
+    flows: one row per connection (key + first seen), updated while it lives.
+    pairs: app + destination (site, else vendor, else IP) with first/last seen
+           and totals. A pair that's new after the learning period is an event.
+    """
+
+    def __init__(self, path):
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(path), timeout=5)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS flows(
+                id INTEGER PRIMARY KEY, key TEXT, app TEXT, proto TEXT, ip TEXT, port TEXT,
+                domain TEXT, site TEXT, org TEXT, asn INTEGER, cc TEXT, city TEXT,
+                first REAL, last REAL, rx INTEGER, tx INTEGER);
+            CREATE UNIQUE INDEX IF NOT EXISTS flows_key ON flows(key, first);
+            CREATE INDEX IF NOT EXISTS flows_last ON flows(last);
+            CREATE TABLE IF NOT EXISTS pairs(
+                app TEXT, dest TEXT, first REAL, last REAL, flows INTEGER, rx INTEGER, tx INTEGER,
+                cc TEXT, org TEXT, domain TEXT, PRIMARY KEY(app, dest));
+            CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE IF NOT EXISTS blocked(
+                id INTEGER PRIMARY KEY, t REAL, domain TEXT, sink TEXT, port INTEGER, app TEXT, pid INTEGER);
+            CREATE INDEX IF NOT EXISTS blocked_t ON blocked(t);
+            CREATE INDEX IF NOT EXISTS blocked_domain ON blocked(domain, t);
+        """)
+        row = self.db.execute("SELECT v FROM meta WHERE k='learn_until'").fetchone()
+        if row:
+            self.learn_until = float(row[0])
+        else:
+            self.learn_until = time.time() + LEARN_HOURS * 3600
+            self.db.execute("INSERT INTO meta VALUES('learn_until', ?)", (str(self.learn_until),))
+        self.db.commit()
+        self.last_flush = 0.0
+        self.last_prune = 0.0
+        self.pending = {}
+
+    def flow_first(self, key, now):
+        """Continue a connection that was already logged before a restart."""
+        row = self.db.execute("SELECT first FROM flows WHERE key=? AND last>? ORDER BY first DESC LIMIT 1",
+                              (key, now - 3 * LOG_FLUSH)).fetchone()
+        return row[0] if row else now
+
+    def record_blocked(self, rows):
+        if rows:
+            rows = rows[:200]   # per tick: a program hammering a blocked name can't fill the log
+            with self.db:
+                self.db.executemany("INSERT INTO blocked(t, domain, sink, port, app, pid) VALUES(?,?,?,?,?,?)", rows)
+
+    def stop_learning(self):
+        now = time.time()
+        with self.db:
+            self.db.execute("REPLACE INTO meta VALUES('learn_until', ?)", (str(now),))
+        self.learn_until = now
+
+    def record(self, conns, now, force=False):
+        """Commit sampled flows in batches, including ones no longer open."""
+        for c in conns:
+            if c["local"]:
+                continue
+            key = c["id"], c["first"]
+            previous = self.pending.pop(key, None)
+            if previous:
+                old, _ = previous
+                c = dict(c, rx=max(c["rx"], old["rx"]), tx=max(c["tx"], old["tx"]),
+                         domain=c["domain"] or old["domain"], site=c["site"] or old["site"])
+            elif len(self.pending) >= LOG_PENDING_LIMIT:
+                del self.pending[next(iter(self.pending))]
+            self.pending[key] = c, now
+        if not force and len(self.pending) < LOG_PENDING_LIMIT and now - self.last_flush < LOG_FLUSH:
+            return []
+        prune = now - self.last_prune > 3600
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            events = self.record_flows(self.pending.values(), now, prune)
+        self.pending.clear()
+        self.last_flush = now
+        if prune:
+            self.last_prune = now
+        return events
+
+    def record_flows(self, observations, flush_time, prune):
+        events = []
+        cur = self.db.cursor()
+        for c, now in observations:
+            key, first = c["id"], c["first"]
+            # Committed flow rows also cover a collector restart. Only
+            # subtract bytes previously counted in a pair, not bytes from
+            # an unnamed connection still waiting to settle.
+            previous = cur.execute(
+                "SELECT app, domain, coalesce(site, org, ip), last, rx, tx FROM flows WHERE key=? AND first=?",
+                (key, first)).fetchone()
+            domain = c["domain"] or (previous[1] if previous else None)
+            cur.execute("""
+                INSERT INTO flows(key, app, proto, ip, port, domain, site, org, asn, cc, city, first, last, rx, tx)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(key, first) DO UPDATE SET last=excluded.last,
+                    rx=max(rx, excluded.rx), tx=max(tx, excluded.tx),
+                    app=excluded.app, org=excluded.org, cc=excluded.cc, city=excluded.city, asn=excluded.asn,
+                    domain=excluded.domain, site=excluded.site""",
+                (key, c["app"], c["proto"], c["ip"], c["port"], domain, c["site"] or site_of(domain), c["org"], c["asn"],
+                 c["cc"], c["city"], first, now, c["rx"], c["tx"]))
+
+            # Pairs: wait until the connection has a name, or has had time to get one.
+            if not domain and now - first < PAIR_SETTLE:
+                continue
+            dest = c["site"] or site_of(domain) or c["org"] or c["ip"]
+            counted = previous and (previous[1] or previous[3] - first >= PAIR_SETTLE)
+            drx = c["rx"] - previous[4] if counted else c["rx"]
+            dtx = c["tx"] - previous[5] if counted else c["tx"]
+            new_flow = not counted or (previous[0], previous[2]) != (c["app"], dest)
+            exists = cur.execute("SELECT 1 FROM pairs WHERE app=? AND dest=?", (c["app"], dest)).fetchone()
+            if exists:
+                cur.execute("UPDATE pairs SET last=?, flows=flows+?, rx=rx+?, tx=tx+? WHERE app=? AND dest=?",
+                            (now, 1 if new_flow else 0, max(0, drx), max(0, dtx), c["app"], dest))
+            else:
+                cur.execute("INSERT INTO pairs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (c["app"], dest, now, now, 1, max(0, drx), max(0, dtx), c["cc"], c["org"], domain))
+                if now >= self.learn_until:
+                    events.append({"type": "new", "app": c["app"], "dest": dest, "domain": domain,
+                                   "org": c["org"], "cc": c["cc"], "country": c["country"],
+                                   "city": c["city"], "ip": c["ip"], "port": c["port"], "t": now})
+        if prune:
+            cutoff = flush_time - LOG_KEEP_DAYS * 86400
+            cur.execute("DELETE FROM flows WHERE last < ?", (cutoff,))
+            cur.execute("DELETE FROM blocked WHERE t < ?", (cutoff,))
+        return events
+
+class UploadWatch:
+    """Unusual uploads: an app that sends more than the limit within ten minutes,
+    and more than three times the most it ever sent in ten minutes before.
+
+    The record per app is kept in a small JSON file. For the first day only the
+    records are kept. Counted from TCP byte counters, to destinations outside the
+    local network; UDP/QUIC has no per-connection counters and is not seen.
+    """
+
+    def __init__(self, limit_bytes, path=None, now=None):
+        self.limit = max(0, int(limit_bytes))
+        self.path = path
+        self.peaks = {}
+        self.since = time.time() if now is None else now
+        self.samples = {}       # app -> [(t, {dest: bytes})] inside the window
+        self.burst = {}         # app -> highest window total of the upload going on
+        self.alerted = {}       # app -> when it last raised an alert
+        self._load()
+
+    def _load(self):
+        if not self.path:
+            return
+        try:
+            with Path(self.path).open("rb") as f:
+                raw = f.read(STATE_MAX_BYTES + 1)
+            d = json.loads(raw) if len(raw) <= STATE_MAX_BYTES else None
+            if (not isinstance(d, dict) or not bounded_number(d.get("since"), 0, 1e30)
+                    or not isinstance(d.get("peaks"), dict)):
+                raise ValueError("invalid upload peaks")
+            self.since = float(d["since"])
+            self.peaks = {str(k): int(v) for k, v in d["peaks"].items() if bounded_number(v, 0, 1e30)}
+        except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
+            self._save()
+
+    def _save(self):
+        if not self.path:
+            return
+        try:
+            write_json_atomic(self.path, {"since": self.since, "peaks": self.peaks})
+        except OSError:
+            pass
+
+    def _commit(self, app):
+        best = self.burst.pop(app, 0)
+        if best > self.peaks.get(app, 0):
+            self.peaks[app] = best
+            self._save()
+
+    def add(self, now, sent):
+        """sent: {app: {dest: bytes}} sent since the previous tick. Returns events."""
+        for app, dests in sent.items():
+            if dests:
+                self.samples.setdefault(app, []).append((now, dests))
+        events = []
+        for app in list(self.samples):
+            rows = [r for r in self.samples[app] if r[0] > now - UPLOAD_WINDOW]
+            if not rows:            # the upload is over: its best ten minutes is the new record
+                del self.samples[app]
+                self._commit(app)
+                continue
+            self.samples[app] = rows
+            totals = {}
+            for _, dests in rows:
+                for dest, n in dests.items():
+                    totals[dest] = totals.get(dest, 0) + n
+            total = sum(totals.values())
+            self.burst[app] = max(self.burst.get(app, 0), total)
+            peak = self.peaks.get(app, 0)
+            if (self.limit <= 0 or total < self.limit or total < UPLOAD_FACTOR * peak
+                    or now < self.since + UPLOAD_LEARN_HOURS * 3600
+                    or now - self.alerted.get(app, 0) < UPLOAD_COOLDOWN):
+                continue
+            dest = max(totals, key=totals.get)
+            events.append({"type": "upload", "app": app, "bytes": total, "window": UPLOAD_WINDOW,
+                           "dest": dest, "destBytes": totals[dest], "peak": peak})
+            self.alerted[app] = now
+            self.burst[app] = total
+            self.peaks[app] = max(peak, total)
+            self._save()
+        return events
+
+
+# ------------------------------------------------------------- main loop
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--interval", type=float, default=2.0)
+    ap.add_argument("--hide-lan", action="store_true", help="leave out connections to local/private addresses")
+    ap.add_argument("--no-rdns", action="store_true",
+                    help="never ask the resolver for the name of an address (reverse DNS)")
+    ap.add_argument("--once", action="store_true", help="print one sample (after one interval) and exit")
+    ap.add_argument("--no-log", action="store_true", help="don't write the connection log (for testing)")
+    ap.add_argument("--upload-alert-mb", type=float, default=0,
+                    help="alert when an app uploads more than this in ten minutes, and far more than it ever did (0 = off)")
+    args = ap.parse_args()
+    interval = max(0.5, args.interval)
+
+    # The log says which app talked to which site: for this user only.
+    os.umask(0o077)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    for path in [STATE_DIR] + [p for p in STATE_DIR.iterdir() if not p.is_symlink() and p.is_file()]:
+        try:
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        except OSError:
+            pass
+    enrich, apps, hist = Enricher(), Apps(), History()
+    enrich.reverse = not args.no_rdns
+    # --once is a read-only diagnostic snapshot: never race with a running collector.
+    log = None if (args.no_log or args.once) else Log(STATE_DIR / "netwatch.db")
+    commands = CommandReader()
+    uploads = None
+    if log and args.upload_alert_mb > 0:
+        uploads = UploadWatch(args.upload_alert_mb * 1e6, STATE_DIR / "upload-peaks.json")
+    sink, blocklist = None, Blocklist()
+    if log:
+        try:
+            sink = Sink()
+            sink.start()
+        except OSError as e:  # port busy (another collector) or similar
+            print(f"netwatch-collect: blocked-attempt listener unavailable: {e}", file=sys.stderr)
+    ifaces = physical_interfaces()
+    prev_counters = read_counters(ifaces)
+    prev_bytes = {}
+    first_seen = {}
+    prev_mono = time.monotonic()
+    prev_socket_mono = None
+    first = True
+
+    while True:
+        time.sleep(interval)
+        now = time.time()
+        mono = time.monotonic()
+        dt = max(0.001, mono - prev_mono)
+        prev_mono = mono
+
+        current = physical_interfaces()
+        if current != ifaces:  # an adapter appeared or went away: count it from now on
+            ifaces = current
+            prev_counters = read_counters(ifaces)
+        rx, tx = read_counters(ifaces)
+        drx, dtx = max(0, rx - prev_counters[0]), max(0, tx - prev_counters[1])
+        prev_counters = (rx, tx)
+        ten_rolled, rolled = hist.add(drx / dt, dtx / dt, drx, dtx) if not args.once else (False, False)
+        if args.once:
+            hist.recent_rx = (hist.recent_rx + [drx / dt])[-RECENT_SAMPLES:]
+            hist.recent_tx = (hist.recent_tx + [dtx / dt])[-RECENT_SAMPLES:]
+            hist.today_rx += drx
+            hist.today_tx += dtx
+
+        enrich.reload_dns()
+        enrich.collect_rdns()
+        conns, seen, sent = [], set(), {}
+        sockets = read_sockets()
+        first_socket_sample = prev_socket_mono is None
+        socket_dt = dt if first_socket_sample else max(0.001, mono - prev_socket_mono)
+        for s in sockets or ():
+            if is_loopback(s["rip"]):
+                continue  # apps talking to themselves on this machine
+            local = is_local(s["rip"])
+            if args.hide_lan and local:
+                continue
+            key = f'{s["proto"]} {s["lip"]}:{s["lport"]} {s["rip"]}:{s["rport"]}'
+            seen.add(key)
+            fresh = key not in first_seen
+            if fresh:
+                first_seen[key] = log.flow_first(key, now) if log and first_socket_sample and not local else now
+            rx_rate = tx_rate = 0.0
+            tx_delta = 0
+            if s["recv"] is not None or s["sent"] is not None:
+                s_recv, s_sent = s["recv"] or 0, s["sent"] or 0
+                p = prev_bytes.get(key)
+                if p:
+                    rx_rate = max(0, s_recv - p[0]) / socket_dt
+                    tx_delta = max(0, s_sent - p[1])
+                    tx_rate = tx_delta / socket_dt
+                elif fresh and not first_socket_sample:
+                    tx_delta = s_sent    # opened since the last tick: all it sent is new
+                prev_bytes[key] = (s_recv, s_sent)
+            domain, source = (None, None) if local else enrich.domain(s["rip"])
+            info = enrich.lookup(s["rip"])
+            if uploads and tx_delta > 0 and not local:
+                app_sent = sent.setdefault(apps.name(s["pid"], s["comm"]), {})
+                dest = site_of(domain) or info.get("org") or s["rip"]
+                app_sent[dest] = app_sent.get(dest, 0) + tx_delta
+            conns.append({
+                "id": key, "proto": s["proto"], "app": apps.name(s["pid"], s["comm"]), "pid": s["pid"],
+                "ip": s["rip"], "port": s["rport"], "lport": s["lport"],
+                "domain": domain, "domainSource": source, "site": site_of(domain),
+                "org": info.get("org"), "asn": info.get("asn"), "local": local,
+                "city": info.get("city"), "cc": info.get("cc"), "country": info.get("country"),
+                "lat": info.get("lat"), "lon": info.get("lon"),
+                "rx": s["recv"] or 0, "tx": s["sent"] or 0,
+                "rxRate": round(rx_rate), "txRate": round(tx_rate),
+                "age": round(now - first_seen[key]), "first": first_seen[key],
+            })
+        # A failed scan gives no evidence that any socket closed.
+        if sockets is not None:
+            prev_socket_mono = mono
+            for key in first_seen.keys() - seen:
+                del first_seen[key]
+                prev_bytes.pop(key, None)
+
+        by_app = {}
+        for c in conns:
+            a = by_app.setdefault(c["app"], {"app": c["app"], "conns": 0, "rx": 0, "tx": 0, "rxRate": 0, "txRate": 0})
+            a["conns"] += 1
+            for k in ("rx", "tx", "rxRate", "txRate"):
+                a[k] += c[k]
+        try:
+            for cmd in commands.poll():
+                if cmd == "stop-learning" and log:
+                    log.stop_learning()
+            events = log.record(conns, now) if log else []
+        except sqlite3.Error as e:   # locked or disk full: retry the pending observations on the next tick
+            print(f"netwatch-collect: log not written: {e}", file=sys.stderr)
+            events = []
+        if uploads:
+            events += uploads.add(now, sent)
+        blocked_now = []
+        if sink and log:
+            rows = []
+            for b in sink.drain():
+                domain = blocklist.domain(b["sink"]) or b["sink"]
+                app = apps.name(b["pid"], b["comm"]) if b["pid"] else (b["comm"] or "unknown")
+                rows.append((b["t"], domain, b["sink"], b["port"], app, b["pid"]))
+                blocked_now.append({"domain": domain, "app": app, "port": b["port"], "t": b["t"]})
+            try:
+                log.record_blocked(rows)
+            except sqlite3.Error as e:
+                print(f"netwatch-collect: blocked attempts not logged: {e}", file=sys.stderr)
+
+        sample = {
+            "t": now, "interval": interval, "events": events, "blocked": blocked_now,
+            "socketScanOk": sockets is not None,
+            "learnUntil": log.learn_until if log else 0,
+            "rxRate": round(drx / dt), "txRate": round(dtx / dt),
+            "todayRx": hist.today_rx, "todayTx": hist.today_tx,
+            "recentRx": [round(v) for v in hist.recent_rx], "recentTx": [round(v) for v in hist.recent_tx],
+            "conns": sorted(conns, key=lambda c: -(c["rxRate"] + c["txRate"] + (c["rx"] + c["tx"]) / 1e6)),
+            "apps": sorted(by_app.values(), key=lambda a: -(a["rxRate"] + a["txRate"] + (a["rx"] + a["tx"]) / 1e6)),
+            "dns": enrich.dns_status, "geo": enrich.db_status(), "interfaces": ifaces,
+        }
+        if ten_rolled or first:
+            sample["tenRx"] = [round(v) for v in hist.ten_rx]
+            sample["tenTx"] = [round(v) for v in hist.ten_tx]
+        if rolled or first:
+            sample["minuteRx"] = [round(v) for v in hist.min_rx]
+            sample["minuteTx"] = [round(v) for v in hist.min_tx]
+        first = False
+        try:
+            sys.stdout.write(json.dumps(sample, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+        except BrokenPipeError:
+            hist.save()
+            return 0
+        if args.once:
+            return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

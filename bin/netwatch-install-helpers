@@ -1,0 +1,190 @@
+#!/bin/bash
+# Install (or remove) the two root helpers of jvdp.netwatch.
+#
+#   sudo netwatch-install-helpers            install / update
+#   sudo netwatch-install-helpers --uninstall
+#
+# Both are copied root-owned to /usr/local/lib/omarchy-netwatch/ (never run
+# root code from a user-writable path).
+#
+# 1) DNS helper (system service omarchy-netwatch-dns)
+# Seeing which name an IP address came from needs systemd-resolved's monitor
+# stream, which only root may read. This installs a root-owned copy of
+# netwatch-dns-helper (never run a root service from a user-writable path)
+# and a sandboxed service that:
+#   - has no network access, no capabilities, no access to /home;
+#   - writes only /run/omarchy-netwatch/dns.json (memory, gone at reboot),
+#     readable by root and your user group only;
+#   - keeps "IP -> looked-up name" for 24 hours, nothing else.
+#
+# 2) Block helper (netwatch-block, run via pkexec when you block/unblock)
+# Blocks domains system-wide in a marked section of /etc/hosts. A polkit action
+# (org.omarchy.netwatch.block) allows it for the active local user after the
+# admin password, asked for every change (auth_admin, never remembered).
+
+set -euo pipefail
+umask 022
+# Root must not pick up tools from the caller's PATH (~/.local/bin, shims).
+export PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+
+UNIT=omarchy-netwatch-dns.service
+BLOCK_UNIT=omarchy-netwatch-block.service
+LIB=/usr/local/lib/omarchy-netwatch
+BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+POLICY=/usr/share/polkit-1/actions/org.omarchy.netwatch.block.policy
+
+[[ $EUID -eq 0 ]] || { echo "Run with sudo: sudo $0 ${*:-}" >&2; exit 1; }
+
+if [[ ${1:-} == --uninstall ]]; then
+  # Let the helper remove mappings before dropping their firewall; if it
+  # refuses a malformed hosts section, leave the installation intact.
+  if [[ -x $LIB/netwatch-block ]]; then
+    "$LIB/netwatch-block" clear || exit 1
+  elif grep -q '^# [<>]* omarchy-netwatch blocklist' /etc/hosts; then
+    echo "The block helper is missing and /etc/hosts still has Netwatch markers." >&2
+    exit 1
+  fi
+  systemctl disable --now "$UNIT" "$BLOCK_UNIT" 2>/dev/null || true
+  rm -f "/etc/systemd/system/$UNIT" "/etc/systemd/system/$BLOCK_UNIT" "$POLICY"
+  command -v nft >/dev/null && nft delete table inet omarchy_netwatch 2>/dev/null || true
+  rm -rf "$LIB" /etc/omarchy-netwatch
+  systemctl daemon-reload
+  if grep -q 'omarchy-netwatch blocklist' /etc/hosts; then
+    echo "Removed the netwatch helpers, but /etc/hosts still has an 'omarchy-netwatch blocklist'" >&2
+    echo "section: delete those lines by hand (sudoedit /etc/hosts)." >&2
+    exit 1
+  fi
+  echo "Removed the netwatch helpers (and their /etc/hosts entries)."
+  exit 0
+fi
+
+user=${SUDO_USER:-}
+[[ -n $user && $user != root ]] || { echo "Run it with sudo from your own account (SUDO_USER unset)." >&2; exit 1; }
+group=$(id -gn "$user")
+[[ $group =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Could not determine a valid group for $user." >&2; exit 1; }
+uid=$(id -u "$user")
+[[ $uid =~ ^[0-9]+$ && $uid -ne 0 ]] || { echo "Could not determine the user id of $user." >&2; exit 1; }
+
+systemctl is-active -q systemd-resolved ||
+  { echo "systemd-resolved isn't running; the DNS helper needs it." >&2; exit 1; }
+command -v nft >/dev/null ||
+  { echo "nft (package nftables) isn't installed; blocking needs it." >&2; exit 1; }
+
+install -d -o root -g root -m 0755 "$LIB"
+install -o root -g root -m 0755 "$BIN/netwatch-dns-helper" "$LIB/netwatch-dns-helper"
+install -o root -g root -m 0755 "$BIN/netwatch-block" "$LIB/netwatch-block"
+# Whose connections to a blocked domain are sent to the collector to be counted
+# (everyone else's are refused outright): the user installing this.
+install -d -o root -g root -m 0755 /etc/omarchy-netwatch
+echo "$uid" >/etc/omarchy-netwatch/owner
+chmod 0644 /etc/omarchy-netwatch/owner
+
+cat >"$POLICY" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Omarchy Netwatch</vendor>
+  <action id="org.omarchy.netwatch.block">
+    <description>Block or unblock a domain for the whole system</description>
+    <message>Netwatch wants to change the system-wide domain blocklist (/etc/hosts)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">$LIB/netwatch-block</annotate>
+  </action>
+</policyconfig>
+EOF
+chmod 0644 "$POLICY"
+
+cat >"/etc/systemd/system/$UNIT" <<EOF
+[Unit]
+Description=Omarchy Netwatch DNS name collector (read-only)
+Documentation=https://github.com/jvdp11/omarchy-netwatch
+After=systemd-resolved.service
+Requires=systemd-resolved.service
+
+[Service]
+Environment=PATH=/usr/sbin:/usr/bin
+ExecStart=/usr/bin/python3 -I $LIB/netwatch-dns-helper
+Restart=always
+RestartSec=5
+MemoryMax=256M
+TasksMax=16
+# Output: /run/omarchy-netwatch/dns.json, readable by root and group $group.
+Group=$group
+RuntimeDirectory=omarchy-netwatch
+RuntimeDirectoryMode=0750
+UMask=0027
+# Sandbox: root only for reading resolved's monitor; nothing else.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Re-create the /etc/hosts section and the sinkhole firewall rule at boot
+# (nftables rules don't survive a reboot on their own).
+cat >"/etc/systemd/system/$BLOCK_UNIT" <<EOF
+[Unit]
+Description=Omarchy Netwatch blocklist (/etc/hosts section + sinkhole firewall rule)
+Documentation=https://github.com/jvdp11/omarchy-netwatch
+After=nftables.service ufw.service
+Before=network-pre.target
+Wants=network-pre.target
+ConditionPathExists=/etc/omarchy-netwatch/blocklist.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PATH=/usr/sbin:/usr/bin
+ExecStart=/usr/bin/python3 -I $LIB/netwatch-block apply
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now "$UNIT"
+systemctl enable "$BLOCK_UNIT" >/dev/null
+# Apply now too: moves existing blocks to sinkhole addresses and adds the rule.
+if [[ -f /etc/omarchy-netwatch/blocklist.json ]]; then
+  "$LIB/netwatch-block" apply >/dev/null ||
+    echo "Warning: could not re-apply the existing blocklist (run: sudo $LIB/netwatch-block apply)." >&2
+fi
+systemctl restart "$UNIT"
+sleep 1
+systemctl --no-pager --lines=3 status "$UNIT" || true
+echo
+echo "Installed:"
+echo "  - DNS helper: names appear as your apps make new DNS lookups"
+echo "  - block helper: block/unblock domains from Netwatch (asks for your password),"
+echo "    with blocked connection attempts counted per app (restored at boot)"
+echo "Remove with: sudo $0 --uninstall"
