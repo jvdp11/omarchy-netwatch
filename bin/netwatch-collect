@@ -123,8 +123,13 @@ def split_addr(addr):
 
 def site_of(domain):
     """Registrable part of a domain, roughly: teams.microsoft.com -> microsoft.com."""
-    if not domain or re.fullmatch(r"[\d.:a-f]+", domain):
+    if not domain:
         return None
+    try:
+        ipaddress.ip_address(domain)   # an address, not a name ("cafe.de" is a name)
+        return None
+    except ValueError:
+        pass
     parts = domain.rstrip(".").split(".")
     if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "ac", "gov", "edu") and len(parts[-1]) == 2:
         return ".".join(parts[-3:])
@@ -195,10 +200,25 @@ class Enricher:
 
     @staticmethod
     def _reverse(ip):
+        """The address's reverse-DNS name, only if that name resolves back to the address.
+
+        Whoever runs an address chooses its PTR record, so an unconfirmed one
+        ("lb-1.github.com" on a rented server) would pass for a known site.
+        """
         try:
-            return tidy(socket.gethostbyaddr(ip)[0], 253) or None
-        except (OSError, UnicodeError):
-            return None
+            name = tidy(socket.gethostbyaddr(ip)[0], 253) or None
+            if not name:
+                return None
+            want = ipaddress.ip_address(ip)
+            for info in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM):
+                try:
+                    if ipaddress.ip_address(info[4][0].split("%")[0]) == want:
+                        return name
+                except ValueError:
+                    continue
+        except (OSError, UnicodeError, ValueError):
+            pass
+        return None
 
     def collect_rdns(self):
         for ip, fut in list(self.rdns_pending.items()):

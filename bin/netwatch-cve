@@ -13,8 +13,9 @@ being used in the wild) and the NVD 2.0 API. Only CVE ids, product names and you
 ever leave the machine. The KEV catalog is cached under ~/.local/state/omarchy-netwatch.
 
 `detect` is non-destructive: it reads installed package versions with `pacman -Q` and compares them
-to the CVE's NVD version ranges. It runs no exploit code and no service binaries. Checking remote
-machines, AI analysis and a PoC-on-request build on top of this read-only core.
+to the CVE's NVD version ranges. It runs no exploit code and no service binaries, and it never
+connects to the software it reports on. `analyze` asks an inference-only AI backend to explain
+that result.
 """
 
 import argparse
@@ -119,8 +120,7 @@ def text(value, limit=200):
 
 
 def watchlist(settings):
-    """The user's watched products/services, lower-cased, plus the apps netwatch has seen, so a CVE
-    for something you clearly run is matched even if you forgot to add it."""
+    """The user's watched products/services, lower-cased."""
     return watch_terms(settings.get("cveWatch"))
 
 

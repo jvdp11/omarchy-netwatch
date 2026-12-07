@@ -58,7 +58,7 @@ class SecurityTests(unittest.TestCase):
             db.write_text("")
             g = ns["main"].__globals__
             patches = {"BACKENDS": backends, "resolve": lambda b: "claude", "DB": db,
-                       "REPORT": tmp / "analysis.json", "save_baseline": lambda pairs: None,
+                       "REPORT": tmp / "analysis.json", "save_baseline": lambda pairs, since: None,
                        "build_context": lambda since: ({"pairs": [], "totals": {}}, []),
                        "stage": lambda name: None}
             with patch.dict(g, patches), patch.object(sys, "argv", ["netwatch-analyze"]), \
@@ -79,35 +79,6 @@ class SecurityTests(unittest.TestCase):
         for path in ROOT.glob("*.qml"):
             for body in re.split(r"\b(?:Text|TextEdit)\s*\{", path.read_text())[1:]:
                 self.assertRegex(body, r"^\s*textFormat:\s*Text.PlainText", path.name)
-
-
-class PocPromptTests(unittest.TestCase):
-    """The PoC generator must tell the model to see past front-end proxies/LBs."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.poc = runpy.run_path(str(ROOT / "bin/netwatch-poc"))
-        cls.prompt = cls.poc["POC_SYSTEM"]
-
-    def test_prompt_requires_front_end_detection(self):
-        p = self.prompt.lower()
-        for term in ("application gateway", "cloudflare", "load balancer", "reverse prox"):
-            self.assertIn(term, p, f"prompt should mention front end: {term!r}")
-
-    def test_prompt_forbids_banner_only_not_vulnerable(self):
-        # Must steer banner-mismatch-behind-a-proxy to inconclusive, not not-vulnerable.
-        p = self.prompt.lower()
-        self.assertIn("never", p)
-        self.assertIn("not-vulnerable", p)
-        self.assertIn("inconclusive", p)
-        self.assertIn("behaviour", p)
-
-    def test_prompt_requires_origin_flag(self):
-        self.assertIn("--origin", self.prompt)
-
-    def test_contract_lists_origin_in_help(self):
-        src = (ROOT / "bin/netwatch-poc").read_text()
-        self.assertIn("--origin", src)
 
 
 class CveVersionTests(unittest.TestCase):
@@ -155,122 +126,66 @@ class CveVersionTests(unittest.TestCase):
                     self.cve.kev_catalog()
 
 
-class PocSandboxTests(unittest.TestCase):
+class DefensiveScopeTests(unittest.TestCase):
+    """The CVE tab compares versions and explains; it never writes or runs test or exploit code."""
+
+    def test_no_script_generation_or_runner_ships(self):
+        self.assertFalse((ROOT / "bin/netwatch-poc").exists())
+        for path in [*ROOT.glob("*.qml"), *ROOT.glob("*.js"), *(ROOT / "bin").iterdir(), ROOT / "README.md"]:
+            if not path.is_file():
+                continue
+            body = path.read_text(errors="replace").lower()
+            for term in ("netwatch-poc", "bwrap", "write a poc", "run exploit", "--mode=exploit"):
+                self.assertNotIn(term, body, f"{path.name}: {term}")
+
+    def test_cve_helper_only_runs_pacman_query(self):
+        src = (ROOT / "bin/netwatch-cve").read_text()
+        self.assertEqual(re.findall(r"subprocess\.(?:run|Popen|call|check_\w+)\((.{0,26})", src), ['["pacman", "-Q", "--", pkg'])
+        self.assertNotIn("os.system", src)
+
+
+class NameTrustTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.poc = runpy.run_path(str(ROOT / "bin/netwatch-poc"))
+        cls.collect = runpy.run_path(str(ROOT / "bin/netwatch-collect"))
 
-    def saved(self, tmp, body, name="CVE-2000-0001-20260101-000000.py"):
-        script = pathlib.Path(tmp) / "CVE-2000-0001" / name
-        script.parent.mkdir(exist_ok=True)
-        script.write_text(body)
-        self.poc["meta_path"](script).write_text("{}")
-        return script
+    def test_hex_letter_domains_are_names_not_addresses(self):
+        site_of = self.collect["site_of"]
+        self.assertEqual(site_of("cafe.de"), "cafe.de")
+        self.assertEqual(site_of("api.dead.beef.cc"), "beef.cc")
+        for addr in ("93.184.216.34", "2a00:1450::200e", "::1"):
+            self.assertIsNone(site_of(addr))
 
-    def test_sandbox_is_built_from_nothing(self):
-        argv = self.poc["sandbox_argv"]("/usr/bin/bwrap", "/store/CVE-2000-0001/x.py")
-        for flag in ("--die-with-parent", "--new-session", "--unshare-all", "--share-net", "--clearenv"):
-            self.assertIn(flag, argv)
-        self.assertEqual(argv[argv.index("--cap-drop") + 1], "ALL")
-        binds = [argv[i + 1] for i, a in enumerate(argv) if a in ("--ro-bind", "--bind", "--ro-bind-try", "--bind-try")]
-        self.assertNotIn("/", binds)
-        self.assertNotIn("--bind", argv)
-        for path in binds:
-            self.assertTrue(path.startswith(("/usr", "/etc/", "/run/systemd/resolve", "/store/")), path)
+    def test_reverse_name_needs_forward_confirmation(self):
+        reverse = self.collect["Enricher"]._reverse
+        sock = self.collect["socket"]
 
-    def test_run_refuses_without_bwrap(self):
+        def forward(answers):
+            return lambda name, *a, **kw: [(sock.AF_INET, sock.SOCK_STREAM, 6, "", (ip, 0)) for ip in answers]
+
+        with patch.object(sock, "gethostbyaddr", return_value=("lb-1.github.com", [], [])):
+            with patch.object(sock, "getaddrinfo", forward(["140.82.112.3"])):
+                self.assertIsNone(reverse("203.0.113.9"))          # the PTR is a claim, nothing more
+            with patch.object(sock, "getaddrinfo", forward(["140.82.112.3", "203.0.113.9"])):
+                self.assertEqual(reverse("203.0.113.9"), "lb-1.github.com")
+            with patch.object(sock, "getaddrinfo", side_effect=OSError("no such name")):
+                self.assertIsNone(reverse("203.0.113.9"))
+
+
+class ReviewBaselineTests(unittest.TestCase):
+    def test_each_period_keeps_its_own_baseline(self):
+        ns = runpy.run_path(str(ROOT / "bin/netwatch-analyze"))
+        g = ns["save_baseline"].__globals__
+        pair = {"app": "Spotify", "dest": "spotify.com", "country": "SE", "mb_received": 5.0, "mb_sent": 0.0}
         with tempfile.TemporaryDirectory() as tmp:
-            script = self.saved(tmp, "print('hi')\n")
-            with patch("shutil.which", return_value=None):
-                r = self.poc["run"](str(script), poc_root=tmp)
-        self.assertFalse(r["ok"])
-        self.assertIn("bwrap", r["error"])
-
-    def test_run_only_takes_saved_pocs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            stray = pathlib.Path(tmp) / "CVE-2000-0001" / "t.sh"
-            stray.parent.mkdir()
-            stray.write_text("echo hi\n")
-            self.assertIn("outside", self.poc["run"](str(stray), poc_root=tmp)["error"])
-            self.assertIn("outside", self.poc["run"]("/usr/bin/env", poc_root="/")["error"])
-            ok = self.saved(tmp, "print('hi')\n")
-            self.assertIn("outside", self.poc["run"](str(ok), poc_root="/")["error"])
-        self.assertFalse(self.poc["generate"]("CVE-2024-1234\n")["ok"])
-
-    def test_sandboxed_script_sees_no_home_run_or_mounts(self):
-        if not shutil.which("bwrap"):
-            self.skipTest("bubblewrap is not installed")
-        body = (
-            "import os\n"
-            "print('HOME', os.path.exists(%r))\n"
-            "print('RUN', sorted(os.listdir('/run')))\n"
-            "print('ROOT', sorted(os.listdir('/')))\n"
-            "print('ENV', sorted(os.environ))\n"
-            "print('RESULT: not-vulnerable')\n" % str(pathlib.Path.home()))
-        with tempfile.TemporaryDirectory() as tmp:
-            r = self.poc["run"](str(self.saved(tmp, body)), poc_root=tmp, timeout=30)
-        if r.get("exitCode") != 0 and "namespace" in r.get("stderr", ""):
-            self.skipTest("user namespaces are not available here")
-        self.assertEqual(r.get("verdict"), "not-vulnerable", r)
-        self.assertIn("HOME False", r["stdout"])
-        self.assertRegex(r["stdout"], r"RUN \[('systemd')?\]")
-        self.assertIn("ROOT ['bin', 'dev', 'etc', 'lib', 'lib64', 'proc', 'run', 'sbin', 'tmp', 'usr']", r["stdout"])
-        self.assertIn("ENV ['HOME', 'LANG', 'PATH', 'PWD']", r["stdout"])
-
-    def test_output_is_bounded(self):
-        if not shutil.which("bwrap"):
-            self.skipTest("bubblewrap is not installed")
-        body = "import sys\nwhile True:\n    sys.stdout.write('x' * 65536)\n"
-        with tempfile.TemporaryDirectory() as tmp:
-            r = self.poc["run"](str(self.saved(tmp, body)), poc_root=tmp, timeout=30)
-        self.assertTrue(r["ok"], r)
-        self.assertFalse(r.get("timedOut"), "the script should be stopped by the size limit, not the timeout")
-        self.assertLessEqual(len(r["stdout"]), 8000)
-
-    def test_destructive_poc_is_refused_by_harness_without_ack(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            script = self.saved(tmp, "print('RESULT: vulnerable')\n")
-            for bad_meta in (
-                json.dumps({"harm": "destructive"}),
-                json.dumps({"harm": "DESTRUCTIVE"}),
-                json.dumps({"harm": "high"}),
-                json.dumps({"harm": None}),
-                json.dumps({}),
-                "not json",
-            ):
-                self.poc["meta_path"](script).write_text(bad_meta)
-                r = self.poc["run"](str(script), mode="exploit", poc_root=tmp)
-                self.assertFalse(r["ok"], bad_meta)
-            # show() also refuses scripts outside the PoC store.
-            outside = pathlib.Path(tmp) / "outside.py"
-            outside.write_text("print(1)\n")
-            pathlib.Path(str(outside) + ".json").write_text("{}")
-            self.assertFalse(self.poc["show"](str(outside), poc_root=tmp)["ok"])
-            self.poc["meta_path"](script).write_text(json.dumps({"harm": "safe-check"}))
-            self.assertTrue(self.poc["show"](str(script), poc_root=tmp)["ok"])
-
-    def test_target_rejects_leading_dash_and_trailing_newline(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            script = self.saved(tmp, "print('RESULT: not-vulnerable')\n")
-            for bad in ("--i-understand-destructive", "-h", "127.0.0.1\n", ""):
-                r = self.poc["run"](str(script), target=bad, poc_root=tmp)
-                self.assertFalse(r["ok"], repr(bad))
-                self.assertIn("target", r["error"])
-
-    def test_last_result_line_wins(self):
-        if not shutil.which("bwrap"):
-            self.skipTest("bubblewrap is not installed")
-        body = "print('RESULT: error')\nprint('done')\nprint('RESULT: vulnerable')\n"
-        with tempfile.TemporaryDirectory() as tmp:
-            r = self.poc["run"](str(self.saved(tmp, body)), poc_root=tmp, timeout=30)
-        if r.get("exitCode") != 0 and "namespace" in r.get("stderr", ""):
-            self.skipTest("user namespaces are not available here")
-        self.assertEqual(r.get("verdict"), "vulnerable", r)
-
-    def test_cve_context_loads_extensionless_cve_script(self):
-        mod = self.poc["_load_cve_module"]()
-        self.assertTrue(callable(mod.one_cve))
-        self.assertTrue(callable(mod.detect))
+            with patch.dict(g, {"BASELINE": pathlib.Path(tmp) / "review-baseline.json"}):
+                ns["save_baseline"]([pair], 3600)
+                key = ns["pair_key"](pair)
+                self.assertEqual(ns["load_baseline"](3600)[key]["mb"], 5.0)
+                self.assertEqual(ns["load_baseline"](86400), {})    # an hour says nothing about a day
+                ns["save_baseline"]([dict(pair, mb_received=120.0)], 86400)
+                self.assertEqual(ns["load_baseline"](3600)[key]["mb"], 5.0)
+                self.assertEqual(ns["load_baseline"](86400)[key]["mb"], 120.0)
 
 
 class AdditionalHardeningTests(unittest.TestCase):
@@ -350,7 +265,6 @@ class AdditionalHardeningTests(unittest.TestCase):
         self.assertFalse(dns["blocked_addr"]("93.184.216.34"))
         self.assertEqual(dns["question_name"]({"question": [{"name": "Api.\x00Example.COM."}]}), "api.example.com")
 
-    def test_service_passes_backend_and_model_to_cve_and_poc(self):
+    def test_service_passes_backend_and_model_to_cve(self):
         src = (ROOT / "Service.qml").read_text()
         self.assertIn('"/netwatch-cve", "analyze",\n                              "--backend=" + aiBackend, "--model=" + aiModel', src)
-        self.assertIn('"/netwatch-poc", "generate", "--backend=" + aiBackend, "--model=" + aiModel', src)

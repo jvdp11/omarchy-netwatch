@@ -20,7 +20,6 @@ Panel {
   ipcTarget: "jvdp.netwatch.panel"
 
   readonly property var svc: bar && bar.shell && bar.shell.serviceFor ? bar.shell.serviceFor("jvdp.netwatch") : null
-  property real pocBusyY: 0   // y of the card whose PoC is being written, for the header button to jump to
 
   // ---- Colours: every one from the theme, each with one meaning ------------------
   // Panel content takes the theme's text colour; barForeground (dark over a
@@ -1969,7 +1968,9 @@ Panel {
                         text: findingActions.allBlocked ? "Blocked" : (findingActions.domains.length === 1 ? "Block " + UiText.sharedText(findingActions.domains[0]) : "Block " + findingActions.domains.length + " domains")
                         iconText: "󰒃"
                         active: findingActions.allBlocked
-                        tooltipText: findingActions.allBlocked ? "Manage in Blocked" : "Block for every program (asks for your password)"
+                        // The names come from the review's text: show every one before the password prompt.
+                        tooltipText: findingActions.allBlocked ? "Manage in Blocked"
+                          : "Block " + UiText.sharedText(findingActions.domains.join(", ")) + " for every program (asks for your password)"
                         onClicked: {
                           if (findingActions.allBlocked) { root.reviewView = "blocked"; return }
                           root.svc.blockMany(findingActions.domains, modelData.title)
@@ -2284,7 +2285,7 @@ Panel {
             width: parent.width
             spacing: Style.space(10)
 
-            // Heading, how many match the watchlist, the PoC being written, and a refresh.
+            // Heading, how many match the watchlist, and a refresh.
             Item {
               width: parent.width
               implicitHeight: Math.max(cveTitle.implicitHeight, cveRefresh.implicitHeight)
@@ -2308,15 +2309,6 @@ Panel {
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: Style.space(6)
-                SmallButton {
-                  visible: !!root.svc && root.svc.cvePocBusyId !== "" && root.svc.cvePocBusyKind === "generate"
-                  text: "Writing " + (root.svc ? root.svc.cvePocBusyId : "")
-                  iconText: "󰅀"
-                  tooltipText: "Go to this CVE"
-                  active: true
-                  Busy { running: !!root.svc && root.svc.cvePocBusyId !== "" }
-                  onClicked: cveScroll.contentY = Math.max(0, Math.min(Math.max(0, cveList.implicitHeight - cveScroll.height), root.pocBusyY))
-                }
                 SmallButton {
                   id: cveRefresh
                   text: root.svc && root.svc.cveLoading ? "Refreshing…" : "Refresh"
@@ -2409,17 +2401,7 @@ Panel {
                     readonly property bool scanning: !!root.svc && root.svc.cveDetectingId === modelData.id
                     readonly property var analysis: (root.svc && root.svc.cveAnalyses) ? root.svc.cveAnalyses[modelData.id] : undefined
                     readonly property bool analysing: !!root.svc && root.svc.cveAnalysingId === modelData.id
-                    readonly property var poc: (root.svc && root.svc.cvePocs) ? root.svc.cvePocs[modelData.id] : undefined
-                    readonly property bool pocBusy: !!root.svc && root.svc.cvePocBusyId === modelData.id
-                    readonly property string pocKind: root.svc ? root.svc.cvePocBusyKind : ""
-                    readonly property bool writing: pocBusy && pocKind === "generate"
                     readonly property bool affected: !!(scan && scan.ok && scan.affected && scan.affected.length)
-                    property bool pocOpen: false
-                    property bool pocArmed: false
-                    // The confirmation doesn't stay armed: not past a few seconds, not past closing the panel.
-                    Timer { id: pocDisarm; interval: 6000; onTriggered: cveCard.pocArmed = false }
-                    Connections { target: root; function onOpenedChanged() { if (!root.opened) cveCard.pocArmed = false } }
-                    onWritingChanged: if (writing) root.pocBusyY = y
                     width: parent.width
                     height: cveRow.implicitHeight + Style.space(20)
                     radius: root.rad
@@ -2498,7 +2480,7 @@ Panel {
                         font.pixelSize: Style.font.bodySmall
                       }
 
-                      // One row of actions: check this machine, ask the AI, a PoC, the full entry.
+                      // One row of actions: check this machine, ask the AI, the full entry.
                       Item {
                         width: parent.width
                         implicitHeight: cveActions.implicitHeight + Style.space(4)
@@ -2520,25 +2502,6 @@ Panel {
                             enabled: !!root.svc && (root.svc.cveAnalysingId === "" || cveCard.analysing)
                             Busy { running: cveCard.analysing }
                             onClicked: root.svc.cveAnalyse(cveCard.modelData.id)
-                          }
-                          SmallButton {
-                            text: cveCard.writing ? "Writing a PoC…" : ((cveCard.poc && cveCard.poc.meta) ? (cveCard.pocOpen ? "Hide PoC" : "Show PoC") : "Write a PoC")
-                            iconText: "󰃤"
-                            active: cveCard.pocOpen && !!cveCard.poc && !!cveCard.poc.meta
-                            enabled: !!root.svc && (root.svc.cvePocBusyId === "" || cveCard.pocBusy)
-                            Busy { running: cveCard.writing }
-                            onClicked: {
-                              if (cveCard.poc && cveCard.poc.meta) { cveCard.pocOpen = !cveCard.pocOpen; return }
-                              cveCard.pocOpen = true
-                              root.svc.cvePocGenerate(cveCard.modelData.id, {
-                                vendor: cveCard.modelData.vendor || "",
-                                product: cveCard.modelData.product || "",
-                                name: cveCard.modelData.name || "",
-                                description: cveCard.modelData.description || cveCard.modelData.name || "",
-                                severity: cveCard.modelData.severity || "",
-                                score: cveCard.modelData.score
-                              })
-                            }
                           }
                         }
                         // Opening the CVE is a button of its own, so a click on the card never does it by accident.
@@ -2630,149 +2593,6 @@ Panel {
                         }
                       }
 
-                      // PoC: harm rating, the script, and the guarded run controls.
-                      Rectangle {
-                        width: parent.width
-                        visible: cveCard.pocOpen && !!cveCard.poc && (!!cveCard.poc.meta || !!cveCard.poc.error)
-                        height: pocCol.implicitHeight + Style.space(16)
-                        radius: root.rad
-                        color: root.cardFill
-                        border.width: 1
-                        border.color: root.lineColor
-
-                        Column {
-                          id: pocCol
-                          anchors.left: parent.left
-                          anchors.right: parent.right
-                          anchors.top: parent.top
-                          anchors.margins: Style.space(8)
-                          spacing: Style.space(6)
-
-                          Text {
-                            textFormat: Text.PlainText
-                            visible: !!cveCard.poc && !!cveCard.poc.error
-                            width: parent.width
-                            wrapMode: Text.Wrap
-                            text: (cveCard.poc && cveCard.poc.error) ? cveCard.poc.error : ""
-                            color: root.alertColor
-                            font.family: root.uiFont
-                            font.pixelSize: Style.font.caption
-                          }
-
-                          Row {
-                            visible: !!cveCard.poc && !!cveCard.poc.meta
-                            spacing: Style.space(8)
-                            Caption { text: "HARM" }
-                            Caption {
-                              text: (cveCard.poc && cveCard.poc.meta) ? String(cveCard.poc.meta.harm).toUpperCase().replace("-", " ") : ""
-                              color: (cveCard.poc && cveCard.poc.meta && cveCard.poc.meta.harm === "destructive") ? root.alertColor
-                                : (cveCard.poc && cveCard.poc.meta && cveCard.poc.meta.harm === "may-disrupt") ? root.warnColor : root.tint(0.7)
-                            }
-                          }
-                          Text {
-                            textFormat: Text.PlainText
-                            visible: !!cveCard.poc && !!cveCard.poc.meta && !!cveCard.poc.meta.whatItChecks
-                            width: parent.width
-                            wrapMode: Text.Wrap
-                            text: (cveCard.poc && cveCard.poc.meta) ? cveCard.poc.meta.whatItChecks : ""
-                            color: root.tint(0.8)
-                            font.family: root.uiFont
-                            font.pixelSize: Style.font.bodySmall
-                          }
-
-                          // The script, for review: select to copy a part, or copy all of it.
-                          Rectangle {
-                            visible: !!cveCard.poc && !!cveCard.poc.meta
-                            width: parent.width
-                            height: Math.min(pocCode.implicitHeight + Style.space(10), Style.space(170))
-                            radius: root.rad
-                            color: Qt.rgba(0, 0, 0, 0.25)
-                            clip: true
-                            Flickable {
-                              anchors.fill: parent
-                              anchors.margins: Style.space(5)
-                              contentHeight: pocCode.implicitHeight
-                              contentWidth: width
-                              clip: true
-                              boundsBehavior: Flickable.StopAtBounds
-                              TextEdit {
-                                textFormat: Text.PlainText
-                                id: pocCode
-                                width: parent.width
-                                readOnly: true
-                                selectByMouse: true
-                                wrapMode: TextEdit.NoWrap
-                                text: (cveCard.poc && cveCard.poc.meta && cveCard.poc.meta.code) ? cveCard.poc.meta.code : ""
-                                color: root.tint(0.85)
-                                selectionColor: root.selectedFill
-                                selectedTextColor: root.fg
-                                font.family: "monospace"
-                                font.pixelSize: Style.font.caption
-                              }
-                            }
-                          }
-
-                          Row {
-                            visible: !!cveCard.poc && !!cveCard.poc.meta
-                            spacing: Style.space(6)
-
-                            SmallButton {
-                              text: (cveCard.pocBusy && cveCard.pocKind === "check") ? "Checking…" : "Run check"
-                              iconText: "󰐊"
-                              tooltipText: "Runs the script in a sandbox without access to your files. Target 127.0.0.1"
-                              enabled: !!root.svc && (root.svc.cvePocBusyId === "" || cveCard.pocBusy)
-                              Busy { running: cveCard.pocBusy && cveCard.pocKind === "check" }
-                              onClicked: { cveCard.pocArmed = false; root.svc.cvePocRun(cveCard.modelData.id, "check") }
-                            }
-                            // Exploit: offered only for explicit safe-check/may-disrupt ratings; two clicks.
-                            SmallButton {
-                              visible: !!cveCard.poc && !!cveCard.poc.meta
-                                && (cveCard.poc.meta.harm === "safe-check" || cveCard.poc.meta.harm === "may-disrupt")
-                              text: (cveCard.pocBusy && cveCard.pocKind === "exploit") ? "Running…" : (cveCard.pocArmed ? "Confirm: run exploit" : "Run exploit")
-                              iconText: "󰀦"
-                              tooltipText: "Against 127.0.0.1 only"
-                              accent: root.alertColor
-                              active: cveCard.pocArmed
-                              enabled: !!root.svc && (root.svc.cvePocBusyId === "" || cveCard.pocBusy)
-                              Busy { running: cveCard.pocBusy && cveCard.pocKind === "exploit" }
-                              onClicked: {
-                                if (!cveCard.pocArmed) { cveCard.pocArmed = true; pocDisarm.restart(); return }
-                                cveCard.pocArmed = false
-                                root.svc.cvePocRun(cveCard.modelData.id, "exploit")
-                              }
-                            }
-                            SmallButton {
-                              text: "Copy"
-                              iconText: "󰆏"
-                              onClicked: root.copy(pocCode.text)
-                            }
-                            SmallButton {
-                              visible: !!cveCard.poc && !!cveCard.poc.meta && !!cveCard.poc.meta.folder
-                              text: "Open folder"
-                              iconText: "󰝰"
-                              onClicked: root.svc.cvePocOpenFolder(cveCard.modelData.id)
-                            }
-                          }
-
-                          // Run result.
-                          Text {
-                            textFormat: Text.PlainText
-                            visible: !!cveCard.poc && !!cveCard.poc.run
-                            width: parent.width
-                            wrapMode: Text.Wrap
-                            text: {
-                              var r = cveCard.poc && cveCard.poc.run
-                              if (!r) return ""
-                              var v = String(r.verdict || "").toUpperCase()
-                              var last = (r.stdout || "").trim().split("\n")
-                              return v + (r.mode ? " · " + r.mode.toUpperCase() : "") + (r.timedOut ? " · TIMED OUT" : "") + "\n" + (last.length ? last[last.length - 1] : "")
-                            }
-                            color: (cveCard.poc && cveCard.poc.run && cveCard.poc.run.verdict === "vulnerable") ? root.alertColor : root.tint(0.8)
-                            font.family: "monospace"
-                            font.pixelSize: Style.font.caption
-                          }
-                        }
-                      }
                     }
                   }
                 }
@@ -2960,9 +2780,12 @@ Panel {
               SettingRow {
                 label: "Muted apps"
                 SettingField {
-                  text: root.svc ? root.svc.mutedApps.join(", ") : ""
+                  // An app name can hold a comma ("Teams · Sales, EU"), so the list is
+                  // only rewritten when the text was really edited.
+                  readonly property string shown: root.svc ? root.svc.mutedApps.join(", ") : ""
+                  text: shown
                   placeholderText: "App names, separated by commas"
-                  onEditingFinished: if (root.svc) root.svc.setSetting("mutedApps", root.svc.cleanList(text.split(",")))
+                  onEditingFinished: if (root.svc && text !== shown) root.svc.setSetting("mutedApps", root.svc.cleanList(text.split(",")))
                 }
               }
 
@@ -3118,19 +2941,10 @@ Panel {
               SettingRow {
                 label: "CVE watchlist"
                 SettingField {
+                  id: lastSettingsField
                   text: root.svc && root.svc.cveWatch ? root.svc.cveWatch.join(", ") : ""
                   placeholderText: "What you run, e.g. nginx, openssh, samba"
                   onEditingFinished: if (root.svc) root.svc.setWatchlist(text.split(","))
-                }
-              }
-
-              SettingRow {
-                label: "PoC folder"
-                SettingField {
-                  id: lastSettingsField
-                  text: root.svc ? root.svc.pocDir : ""
-                  placeholderText: "~/.local/state/omarchy-netwatch/poc"
-                  onEditingFinished: if (root.svc) root.svc.setSetting("pocDir", text.trim())
                 }
               }
             }

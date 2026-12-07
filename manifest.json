@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "jvdp.netwatch",
   "name": "Omarchy Netwatch",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "jvdp",
   "license": "MIT",
   "description": "Little Snitch-style network monitor for the Omarchy bar: live speeds and history, connections per app resolved to domains and vendors, a world map of your traffic, on-demand AI review and system-wide domain blocking.",

@@ -34,7 +34,7 @@ Built for the Omarchy 4.6 shell. The interface is in English.
 - [Privileged helpers (optional)](#privileged-helpers-optional)
 - [Blocking](#blocking)
 - [AI review](#ai-review)
-- [CVEs and PoC scripts](#cves-and-poc-scripts)
+- [CVEs](#cves)
 - [Privacy and network](#privacy-and-network)
 - [Security model](#security-model)
 - [Data sources and accuracy](#data-sources-and-accuracy)
@@ -59,7 +59,7 @@ Built for the Omarchy 4.6 shell. The interface is in English.
 | **Unusual upload** | *"rclone uploaded 480 MB"*: an app that sends more than a limit you pick (50 MB, 200 MB, 1 GB) within ten minutes, and at least three times the most it ever sent in ten minutes before. The first day only learns. TCP to outside your network; UDP/QUIC has no byte counters. |
 | **Map** | A pixel world with dotted trails from home to every destination and packets flying while data flows. Scroll to zoom, drag to pan, hover for details. |
 | **Security · Review** | An AI review of the last 1h / 24h / 7d: a verdict, a summary, findings with severity, evidence and a concrete next step, and trackers/telemetry. |
-| **Security · CVEs** | The CISA Known-Exploited feed with your watchlist first, plus NVD search by product or score. Per CVE: **Scan this machine** (read-only version check), **Ask AI**, and **Write a PoC**: an inference-only AI writes a real detection script for assessing your own hosts, saved per CVE and run by a controlled harness (safe check by default; exploit mode is a separate, confirmed step). |
+| **Security · CVEs** | The CISA Known-Exploited feed with your watchlist first, plus NVD search by product or score. Per CVE: **Scan this machine** (a read-only comparison of installed package versions), **Ask AI** for a plain-language assessment, and a link to the NVD entry with the vendor advisories. Nothing is probed, tested or run against any machine. |
 | **Act on findings** | **Accept** (future reviews stop reporting it), **Block** its domain system-wide, or **Ask AI** what blocking would break and what the alternatives are. |
 | **Blocking** | Domain blocking for every program, with **attempt counters per app** via a sinkhole. Unblock any time; a manual block field too. |
 | **Search & filter** | Search by app, domain, vendor, country, IP, or port in Overview, Connections, Log, and Map. Clicking an app filters traffic; opening Log from a notification applies its filter to Log only. |
@@ -84,8 +84,7 @@ for what that adds.
 | `pacman` | the CVE tab's read-only "Scan this machine" version check | yes |
 | `wl-copy`, `xdg-open`, `omarchy-notification-send` | copy buttons, opening links, alerts | yes |
 | `nft`, `pkexec` (polkit) | only for blocking, with the helpers installed | `nft`: check `command -v nft` |
-| `bwrap` (bubblewrap) | sandbox for "Write a PoC" runs; without it PoCs refuse to run | check `command -v bwrap`, else `omarchy pkg add bubblewrap` |
-| `claude` or [Ollama](https://ollama.com) | optional, the AI review, "Ask AI" and PoC writing. Other agent CLIs are disabled until an inference-only mode can be enforced. | no |
+| `claude` or [Ollama](https://ollama.com) | optional, the AI review and "Ask AI". Other agent CLIs are disabled until an inference-only mode can be enforced. | no |
 
 ## Install
 
@@ -202,7 +201,9 @@ separate installer that **you run yourself with `sudo`**. The plugin never
 installs or runs it for you. Without it you lose only these two things:
 
 - Domain names fall back to reverse DNS, which for cloud addresses is mostly
-  junk (`ec2-3-65-...amazonaws.com`).
+  junk (`ec2-3-65-...amazonaws.com`). Whoever runs an address chooses that
+  name, so Netwatch only shows one that also resolves back to the same
+  address; the rest appear by vendor or IP.
 - Blocking is unavailable.
 
 Monitoring, history, the map, alerts, the AI review and the CVE tab all work
@@ -311,7 +312,7 @@ findings, trackers, notes).
 
 - **Accepted** pairs go only as a count, unless they grew a lot (10× and
   +50 MB) or moved country; then they're sent again, marked as changed.
-- **Delta:** pairs unchanged since the previous review and without strong
+- **Delta:** pairs unchanged since the previous review of the same period and without strong
   signals go as per-app counts. A first 24 h review is ~10k tokens; later ones
   are often under 1k.
 - **Blocked** domains go as names with their attempt counts.
@@ -336,32 +337,22 @@ netwatch-analyze --triage ollama               # two-stage review from the shell
 netwatch-analyze --backends                    # installed AI tools (JSON)
 ```
 
-## CVEs and PoC scripts
+## CVEs
 
 The Security tab lists the CISA Known-Exploited feed with your watchlist first,
-and searches NVD by product or score. Per CVE you can **Scan this machine** (a
-read-only version check), **Ask AI**, or **Write a PoC**.
-The version check is advisory: when NVD requires additional configuration
-conditions that a package version can't establish, the result is inconclusive.
+and searches NVD by product or score. Per CVE you can:
 
-On a CVE in the Security tab, **Write a PoC** asks your chosen inference-only
-AI backend and model from Settings (Claude or local Ollama, which can only
-return text) for a detection script for that CVE, a Python or bash script saved
-under `~/.local/state/omarchy-netwatch/poc/<CVE>/` (or the PoC location you set)
-with a harm rating. Nothing runs at that point. You then run it yourself: the
-default is a non-destructive check, and exploit mode is a separate, explicit
-step (the harness itself refuses `destructive`-rated PoCs in exploit mode unless
-`--i-understand-destructive` is passed on the command line). Scripts run inside
-a bubblewrap sandbox with a timeout and an output limit, and the harness refuses
-to run without `bwrap`. The sandbox starts empty and gets only `/usr`
-(read-only), the files name resolution and TLS need, and the script: no home
-folder, no `/run` (so no D-Bus, Docker or other service sockets), no mounted
-drives, no view of your other processes, no capabilities. **The network is left
-on**, because reaching the target is the point; that includes services listening
-on this machine's loopback, so treat a generated script as untrusted code with
-network access and read it (the panel shows it) before you run it. The feature
-is meant for testing machines you own or are authorised to test; point it only
-at those.
+- **Scan this machine:** reads installed package versions with `pacman -Q` and
+  compares them with the version ranges NVD lists for the CVE. It is advisory:
+  when NVD requires configuration conditions that a package version can't
+  establish, the result is inconclusive.
+- **Ask AI:** sends the CVE text and that scan result to your inference-only
+  backend for a plain-language assessment and one recommended next step.
+- **Open the entry:** the NVD page, with the vendor advisories, in your browser.
+
+That is all it does. Netwatch does not probe services, does not connect to the
+machines it reports on, and neither writes nor runs test or exploit code, on
+this machine or any other.
 
 ## Privacy and network
 
@@ -369,8 +360,9 @@ at those.
   kernel byte counters. The traffic itself is never touched.
 - **Offline enrichment.** Vendors and places come from local DB-IP databases;
   names from your own DNS lookups. An address without a name is asked of your
-  DNS resolver once (reverse DNS); switch that off in Settings if you don't
-  want your resolver to see those questions.
+  DNS resolver once (reverse DNS, and a forward lookup of the answer to
+  confirm it); switch that off in Settings if you don't want your resolver to
+  see those questions.
 - **Private files.** The log and every other state file are readable by your
   user only.
 - **AI only when you press the button.** No background or scheduled reviews.
@@ -385,12 +377,11 @@ Every outbound call the plugin makes:
 | Call | When | What is sent |
 |---|---|---|
 | `https://download.db-ip.com/free/dbip-{asn,city}-lite-YYYY-MM.mmdb.gz` | `netwatch-update-db`, when you ask (the panel offers it when the files are old) | nothing but the request |
-| `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json` | opening the CVE tab; cached in `kev.json` for 6 hours | nothing but the request |
+| `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json` | opening the CVE tab, pressing Refresh there, or changing the CVE watchlist; cached in `kev.json` for 6 hours | nothing but the request |
 | `https://services.nvd.nist.gov/rest/json/cves/2.0` | CVE searches and lookups in the CVE tab | the CVE id or your search term |
-| your DNS resolver (reverse lookup) | when a connection's address has no name from the DNS helper; off with *Reverse DNS for unnamed addresses* in Settings | the IP address |
+| your DNS resolver (reverse lookup, then a forward lookup to confirm it) | when a connection's address has no name from the DNS helper; off with *Reverse DNS for unnamed addresses* in Settings | the IP address, then the name it returned |
 | Claude (`claude -p`) | On-demand AI actions using Claude, or a review with Haiku triage enabled | the relevant context, including app names, domains or bare IP addresses, vendors, ports and volumes; for a CVE, its text and reported package versions |
 | Ollama at `127.0.0.1:11434` | On-demand AI actions using Ollama; Netwatch connects directly, without proxies or redirects | the relevant context goes to the local daemon; Ollama may download a model or use a cloud model depending on its configuration |
-| the target you give | running a generated PoC | whatever the PoC script sends to that target |
 
 App names in that context are whatever the program calls itself (a Teams
 profile title, the folder of a script), and names and CVE texts come from the
@@ -424,15 +415,14 @@ tab open in your browser.
   before you run it, as with any script you give root.
 - **Untrusted text stays text.** Network metadata and AI replies are rendered
   as plain text.
-- **AI backends are inference-only.** Analysis, CVE review and PoC writing
+- **AI backends are inference-only.** Analysis and CVE review
   follow your chosen backend/model and support only Claude (run in an empty
   working directory with tools, MCP and local settings disabled) or local
   Ollama (direct loopback, bypassing proxies). Other agent adapters fail closed,
   including previously configured backends. No review may grant an agent access
   to local tools or files.
-- **Generated PoC scripts run in a sandbox**, and only when you start them:
-  no home folder, no `/run`, no mounts, no capabilities; network on. The harness
-  enforces the `destructive` exploit-mode refusal itself.
+- **CVE checks are read-only.** The scan compares package versions; nothing is
+  sent to, or run against, the software it reports on.
 
 To report a vulnerability, open an issue on the repository, or a private
 security advisory if the details should not be public.
@@ -468,9 +458,8 @@ security advisory if the details should not be public.
 | `~/.local/state/omarchy-netwatch/decisions.json` | Accepted findings |
 | `~/.local/state/omarchy-netwatch/upload-peaks.json` | The most each app ever uploaded in ten minutes |
 | `~/.local/state/omarchy-netwatch/analysis.json` | The latest AI review |
-| `~/.local/state/omarchy-netwatch/review-baseline.json` | Pairs as of the last review (for the delta) |
+| `~/.local/state/omarchy-netwatch/review-baseline.json` | Pairs as of the last review of each period (for the delta) |
 | `~/.local/state/omarchy-netwatch/kev.json` | Cached CISA Known-Exploited list (6 hours) |
-| `~/.local/state/omarchy-netwatch/poc/` | Generated PoC scripts, one subfolder per CVE (unless you set another location) |
 | `~/.local/share/omarchy-netwatch/*.mmdb` | Offline IP databases |
 | `/run/omarchy-netwatch/dns.json` | DNS helper output (memory, 24 h) |
 | `/etc/omarchy-netwatch/blocklist.json` | Blocked domains with their sinkhole address |
@@ -504,7 +493,6 @@ omarchy-shell shell toggle jvdp.netwatch      # open/close the panel
 | Warning sign on the bar | The collector has a problem: `omarchy-shell jvdp.netwatch status`, then `omarchy-shell jvdp.netwatch restart`. |
 | AI review unavailable | Install and sign in to `claude`, or run Ollama. Other agent CLIs are disabled. |
 | CVE tab empty or failing | It needs internet access to CISA and NVD. |
-| PoC refuses to run | Install `bwrap` (`omarchy pkg add bubblewrap`). Scripts outside the PoC store are refused. |
 
 ## Remove
 
@@ -527,8 +515,6 @@ omarchy-shell shell toggle jvdp.netwatch      # open/close the panel
    rm -r ~/.local/share/omarchy-netwatch
    rm ~/.config/omarchy/omarchy-netwatch.json
    ```
-
-   If you set a custom PoC location in Settings, that folder is yours to delete.
 
 ## Develop
 
@@ -566,9 +552,8 @@ workflow in [AGENTS.md](AGENTS.md).
 | `bin/netwatch-open` | What the notification buttons run: open the panel on something, block, mute |
 | `bin/netwatch-query` | Reads the log for the Log and Blocked views (JSON) |
 | `bin/netwatch-analyze` | AI review: context, signals, minimisation, triage |
-| `bin/netwatch_ai.py` | Shared AI backends (inference-only Claude, Ollama) for the review, CVEs and PoCs |
+| `bin/netwatch_ai.py` | Shared AI backends (inference-only Claude, Ollama) for the review and the CVE tab |
 | `bin/netwatch-cve` | CVE tab: CISA KEV feed, NVD search, read-only "Scan this machine" |
-| `bin/netwatch-poc` | Writes PoC scripts through an inference-only backend and runs them in a bubblewrap sandbox |
 | `bin/netwatch-update-db` | Downloads the DB-IP Lite databases |
 | `bin/netwatch-dns-helper` | DNS helper (root system service) |
 | `bin/netwatch-block` | Block helper: `/etc/hosts` section and nftables sinkhole (root via pkexec) |

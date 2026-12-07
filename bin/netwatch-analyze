@@ -204,8 +204,7 @@ def build_context(since_s):
         new_meaningful = log_started < since   # otherwise everything is "new" because logging is new
         raw_acc = load_json(DECISIONS, {}).get("accepted")
         accepted = [a for a in raw_acc if isinstance(a, dict)] if isinstance(raw_acc, list) else []
-        raw_base = load_json(BASELINE, {}).get("pairs")
-        baseline = raw_base if isinstance(raw_base, dict) else {}
+        baseline = load_baseline(since_s)
         blocked = blocked_stats(db, since)
         blocked_domains = [b["domain"] for b in blocked]
     finally:
@@ -312,10 +311,29 @@ def build_context(since_s):
     return context, pairs
 
 
-def save_baseline(pairs):
-    data = {"generated": time.time(), "pairs": {
+def period_key(since_s):
+    return str(max(60, round(float(since_s))))
+
+
+def baseline_periods():
+    raw = load_json(BASELINE, {}).get("periods")
+    return {k: v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+
+def load_baseline(since_s):
+    """Pairs as of the last review over the same period: an hour's megabytes say
+    nothing about a day's, so each period is compared with itself only."""
+    raw = baseline_periods().get(period_key(since_s), {}).get("pairs")
+    return raw if isinstance(raw, dict) else {}
+
+
+def save_baseline(pairs, since_s):
+    periods = baseline_periods()
+    periods[period_key(since_s)] = {"generated": time.time(), "pairs": {
         pair_key(p): {"mb": round(p["mb_received"] + p["mb_sent"], 2), "country": p["country"]} for p in pairs}}
-    write_json_atomic(BASELINE, data)
+    # Keep the periods reviewed most recently; the panel offers three.
+    keep = sorted(periods, key=lambda k: periods[k].get("generated", 0) if type(periods[k].get("generated")) in (int, float) else 0)[-6:]
+    write_json_atomic(BASELINE, {"generated": time.time(), "periods": {k: periods[k] for k in keep}})
 
 
 ADVICE_SYSTEM = """You advise one person about a single network destination on their Linux
@@ -524,7 +542,7 @@ def main():
         print(str(e), file=sys.stderr)
         return 1
 
-    save_baseline(all_pairs)
+    save_baseline(all_pairs, args.since)
     # The model's answer first: it can't overwrite what this script states itself.
     report = {
         **{k: v for k, v in result.items() if k in SCHEMA["properties"]},

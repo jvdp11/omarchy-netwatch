@@ -46,7 +46,6 @@ Item {
   property var cveResults: null
   property bool cveSearching: false
   property string cveError: ""
-  property string pocDir: ""           // where PoCs are written (empty = ~/.local/state/omarchy-netwatch/poc); each CVE gets a subfolder
   property bool hideHelperNotice: false  // the "names are reverse DNS" notice on Connections was dismissed
   property string aiTriage: "off"      // first pass before the analysis: off | ollama (local) | claude (Haiku)
   property string aiTriageModel: ""    // empty = qwen3:14b (Ollama) / claude-haiku-5-5
@@ -179,7 +178,7 @@ Item {
       interval: interval, hideLan: hideLan, reverseDns: reverseDns, barDisplay: barDisplay, units: units, home: customHome,
       notifyNew: notifyNew, notifyBlocked: notifyBlocked, mutedApps: mutedApps, uploadAlertMb: uploadAlertMb,
       defaultTab: defaultTab, aiBackend: aiBackend, aiModel: aiModel,
-      aiTriage: aiTriage, aiTriageModel: aiTriageModel, cveWatch: cveWatch, pocDir: pocDir,
+      aiTriage: aiTriage, aiTriageModel: aiTriageModel, cveWatch: cveWatch,
       hideHelperNotice: hideHelperNotice
     }, null, 2) + "\n")
     if (changed && (name === "interval" || name === "hideLan" || name === "reverseDns" || name === "uploadAlertMb")) restart()
@@ -225,7 +224,6 @@ Item {
     if (typeof s.aiModel === "string") aiModel = s.aiModel
     if (["off", "ollama", "claude"].indexOf(s.aiTriage) >= 0) aiTriage = s.aiTriage
     if (typeof s.aiTriageModel === "string") aiTriageModel = s.aiTriageModel
-    if (typeof s.pocDir === "string") pocDir = s.pocDir
     if (typeof s.hideHelperNotice === "boolean") hideHelperNotice = s.hideHelperNotice
     if (Array.isArray(s.cveWatch)) cveWatch = s.cveWatch.filter(function(t) { return typeof t === "string" && t.trim() !== "" })
   }
@@ -239,8 +237,11 @@ Item {
     loadCveFeed()
   }
 
+  property bool cveReloadWanted: false   // the watchlist changed while a feed was loading
+
   function loadCveFeed() {
-    if (cveLoading) return
+    if (cveLoading) { cveReloadWanted = true; return }
+    cveReloadWanted = false
     cveError = ""
     cveLoading = true
     var cmd = [root.binDir + "/netwatch-cve", "feed", "--limit", "60"]
@@ -288,55 +289,6 @@ Item {
     cveAnalyseProc.command = [root.binDir + "/netwatch-cve", "analyze",
                               "--backend=" + aiBackend, "--model=" + aiModel, "--", id]
     cveAnalyseProc.running = true
-  }
-
-  // PoC on request. Per CVE id: { meta } after generate, { meta, run } after a run.
-  // The AI writes the PoC (it runs nothing); this calls the controlled runner. The UI
-  // never passes --i-understand-destructive, so a destructive PoC refuses itself.
-  property var cvePocs: ({})
-  property string cvePocBusyId: ""
-  property string cvePocBusyKind: ""   // "generate" | "check" | "exploit"
-
-  function _setPoc(id, patch) {
-    var next = Object.assign({}, root.cvePocs)
-    next[id] = Object.assign({}, next[id] || {}, patch)
-    root.cvePocs = next
-  }
-
-  function cvePocGenerate(id, facts) {
-    if (!id || cvePocBusyId !== "") return
-    cvePocBusyId = id
-    cvePocBusyKind = "generate"
-    cvePocGenProc.targetId = id
-    _setPoc(id, { run: null, error: "" })
-    var cmd = [root.binDir + "/netwatch-poc", "generate", "--backend=" + aiBackend, "--model=" + aiModel]
-    if (pocDir && pocDir.trim() !== "") cmd.push("--out-dir=" + pocDir.trim())
-    if (facts) cmd.push("--facts=" + JSON.stringify(facts))
-    cmd.push("--", id)
-    cvePocGenProc.command = cmd
-    cvePocGenProc.running = true
-  }
-
-  // Open a generated PoC's folder in the file manager.
-  function cvePocOpenFolder(id) {
-    var p = root.cvePocs[id]
-    if (p && p.meta && typeof p.meta.folder === "string" && p.meta.folder.indexOf("/") === 0)
-      Quickshell.execDetached(["xdg-open", p.meta.folder])
-  }
-
-  function cvePocRun(id, mode) {
-    if (!id || cvePocBusyId !== "") return
-    var p = root.cvePocs[id]
-    if (!p || !p.meta || !p.meta.script) return
-    cvePocBusyId = id
-    cvePocBusyKind = mode
-    cvePocRunProc.targetId = id
-    var cmd = [root.binDir + "/netwatch-poc", "run",
-               "--mode=" + mode, "--target=127.0.0.1", "--timeout=90"]
-    if (pocDir && pocDir.trim() !== "") cmd.push("--poc-root=" + pocDir.trim())
-    cmd.push("--", p.meta.script)
-    cvePocRunProc.command = cmd
-    cvePocRunProc.running = true
   }
 
   function restart() {
@@ -418,7 +370,8 @@ Item {
     if (domain === "") { blockedDetail = {}; return }
     var cmd = [root.binDir + "/netwatch-query", "--blocked", "--domain=" + domain,
                "--since", String(30 * 86400), "--limit", "40"]
-    if (blockedDetailProc.running) { blockedDetailProc.pending = cmd; return }  // started from onExited
+    if (blockedDetailProc.running) { blockedDetailProc.pending = cmd; blockedDetailProc.pendingDomain = domain; return }  // started from onExited
+    blockedDetailProc.domain = domain
     blockedDetailProc.command = cmd
     blockedDetailProc.running = true
   }
@@ -428,6 +381,7 @@ Item {
     var out = Object.create(null)
     function norm(v) { return String(v || "").trim().toLowerCase().replace(/\.+$/, "") }
     var ips = dnsFile.ips || {}
+    if (typeof ips !== "object" || Array.isArray(ips)) ips = {}
     for (var ip in ips) {
       var n = norm(ips[ip] && ips[ip].name)
       if (n && (n === domain || n.endsWith("." + domain))) out[n] = true
@@ -472,6 +426,7 @@ Item {
     var job = blockQueue[0]
     blockQueue = blockQueue.slice(1)
     var cmd = ["pkexec", blockHelper]
+    if (!job.unblock) dnsFile.refresh()
     if (job.unblock) {
       cmd = cmd.concat(["unblock", job.unblock])
     } else {
@@ -514,7 +469,14 @@ Item {
         for (var i = 0; i < keys.length; i++) c[keys[i]] = c[keys[i]] === undefined || c[keys[i]] === null ? "" : String(c[keys[i]]).slice(0, 2000)
         return c
       })
-    out.privacy = Array.isArray(a.privacy) ? a.privacy.filter(function(p) { return p && typeof p === "object" }).slice(0, 12) : []
+    out.privacy = (Array.isArray(a.privacy) ? a.privacy : [])
+      .filter(function(p) { return p && typeof p === "object" && !Array.isArray(p) }).slice(0, 12)
+      .map(function(p) {
+        var c = {}
+        var keys = ["app", "dest", "why"]
+        for (var i = 0; i < keys.length; i++) c[keys[i]] = p[keys[i]] === undefined || p[keys[i]] === null ? "" : String(p[keys[i]]).slice(0, 2000)
+        return c
+      })
     out.notable = textList(a.notable, 12)
     out.stages = Array.isArray(a.stages) ? a.stages.filter(function(x) { return x && typeof x === "object" }).slice(0, 4) : []
     if (a.verdict !== undefined) out.verdict = String(a.verdict).slice(0, 40)
@@ -814,8 +776,23 @@ Item {
   Process {
     id: blockedDetailProc
     property var pending: null
-    onExited: if (pending) { command = pending; pending = null; running = true }
-    stdout: StdioCollector { onStreamFinished: { try { root.blockedDetail = JSON.parse(text) } catch (e) {} } }
+    property string pendingDomain: ""
+    property string domain: ""
+    onExited: if (pending) { command = pending; domain = pendingDomain; pending = null; running = true }
+    // Always a complete answer for the domain that was asked: no log yet, or a
+    // failed query, is "nothing recorded", not a spinner that never ends.
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var d = null
+        try { d = JSON.parse(text) } catch (e) {}
+        if (!d || typeof d !== "object" || Array.isArray(d)) d = {}
+        root.blockedDetail = {
+          domain: blockedDetailProc.domain,
+          apps: Array.isArray(d.apps) ? d.apps : [],
+          recent: Array.isArray(d.recent) ? d.recent : []
+        }
+      }
+    }
   }
 
   // Blocked attempts are shown in the panel only: refresh them while one is open.
@@ -872,13 +849,14 @@ Item {
     property var ips: ({})
     path: "/run/omarchy-netwatch/dns.json"
     printErrors: false
-    onLoaded: {
-      try { ips = JSON.parse(text()).ips || {} } catch (e) {}
+    // The names are only used to list the hosts under a domain being blocked,
+    // so they are read at that moment and not on a timer.
+    function refresh() {
+      reload()
+      waitForJob()
+      try { ips = JSON.parse(text()).ips || {} } catch (e) { ips = {} }
     }
   }
-
-  // New names arrive as apps look them up.
-  Timer { interval: 15000; running: true; repeat: true; triggeredOnStart: true; onTriggered: dnsFile.reload() }
 
   FileView {
     id: decisionsFile
@@ -888,7 +866,9 @@ Item {
     onLoaded: {
       try {
         var d = JSON.parse(text())
-        root.accepted = d.accepted || []
+        root.accepted = (Array.isArray(d.accepted) ? d.accepted : []).filter(function(a) {
+          return a && typeof a === "object" && !Array.isArray(a) && typeof a.app === "string" && typeof a.dest === "string"
+        })
       } catch (e) { root.accepted = [] }
     }
   }
@@ -903,7 +883,7 @@ Item {
       }
     }
     stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") root.cveError = text.trim().split("\n").slice(-1)[0] }
-    onExited: root.cveLoading = false
+    onExited: { root.cveLoading = false; if (root.cveReloadWanted) root.loadCveFeed() }
   }
 
   Process {
@@ -970,49 +950,15 @@ Item {
   }
 
   Process {
-    id: cvePocGenProc
-    property string targetId: ""
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var id = cvePocGenProc.targetId || root.cvePocBusyId
-        if (!id) return
-        try {
-          var d = JSON.parse(text)
-          if (d.ok) root._setPoc(id, { meta: d.poc, run: null, error: "" })
-          else root._setPoc(id, { error: d.error || "could not write a PoC" })
-        } catch (e) {
-          root._setPoc(id, { error: "Could not read the PoC result" })
-        }
-      }
-    }
-    stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") root.cveError = text.trim().split("\n").slice(-1)[0] }
-    onExited: { root.cvePocBusyId = ""; root.cvePocBusyKind = "" }
-  }
-
-  Process {
-    id: cvePocRunProc
-    property string targetId: ""
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var id = cvePocRunProc.targetId || root.cvePocBusyId
-        if (!id) return
-        try {
-          var d = JSON.parse(text)
-          root._setPoc(id, d.ok ? { run: d, error: "" } : { error: d.error || "the run failed" })
-        } catch (e) {
-          root._setPoc(id, { error: "Could not read the run result" })
-        }
-      }
-    }
-    stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") root.cveError = text.trim().split("\n").slice(-1)[0] }
-    onExited: { root.cvePocBusyId = ""; root.cvePocBusyKind = "" }
-  }
-
-  Process {
     id: analyseProc
     stdout: SplitParser { onRead: function(line) { if (line.indexOf("@stage ") === 0) root.analysisStage = line.slice(7).trim() } }
     stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") root.analysisError = text.trim().split("\n").slice(-1)[0] }
-    onExited: { root.analysing = false; root.analysisStage = ""; reportFile.reload() }
+    onExited: function(exitCode) {
+      // Killed before it could write a report: the file still holds the previous
+      // review, which must not be announced as this one.
+      if (exitCode !== 0 && root.analysisError === "") root.analysisError = "The review stopped before it finished"
+      root.analysing = false; root.analysisStage = ""; reportFile.reload()
+    }
   }
 
   Process {
