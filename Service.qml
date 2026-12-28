@@ -643,13 +643,10 @@ Item {
   // Everything that varies goes after --with, each as one argument: never into a
   // command line. The buttons run bin/netwatch-open with a fixed first word.
   function notify(n) {
-    // App and domain names end up in both texts. The body goes in as an option
-    // value (plain text, never read as an option); a headline that starts with
-    // "-" gets an invisible word joiner in front so it isn't parsed as one.
-    var headline = UiText.sharedText(n.headline).replace(/[\r\n]+/g, " ").slice(0, 200)
-    if (headline.charAt(0) === "-") headline = "\u2060" + headline
+    // App and domain names end up in both texts, so UiText makes them safe as
+    // positionals. Not --body-text: Omarchy 4.6 doesn't have it and sends nothing.
     var cmd = ["omarchy-notification-send", "--app-name", "Netwatch", "-g", n.glyph, "-u", n.urgency || "normal",
-               "--body-text", String(n.body || "").slice(0, 1000), headline]
+               UiText.notificationHeadline(n.headline), UiText.notificationBody(n.body)]
     var actions = n.actions || []
     for (var i = 0; i < actions.length; i++) cmd.push("--action", UiText.sharedText(actions[i][0]), root.binDir + "/netwatch-open", actions[i][1])
     if (actions.length > 0) cmd = cmd.concat(["--with"], (n.subject || ["", "", ""]).map(function(v) { return String(v || "") }))

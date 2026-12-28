@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import pathlib
 import runpy
 import shutil
@@ -205,9 +206,9 @@ class DisplayAndAnalysisTests(unittest.TestCase):
 
     def test_notification_separates_display_text_from_action_argv(self):
         source = (ROOT / "Service.qml").read_text()
-        self.assertIn("UiText.sharedText(n.headline)", source)
+        self.assertIn("UiText.notificationHeadline(n.headline), UiText.notificationBody(n.body)]", source)
+        self.assertNotIn('"--body-text"', source)
         self.assertIn("UiText.sharedText(actions[i][0])", source)
-        self.assertIn('"--body-text", String(n.body', source)
         self.assertIn('cmd.concat(["--with"], (n.subject', source)
         node = shutil.which("node")
         if not node:
@@ -215,6 +216,50 @@ class DisplayAndAnalysisTests(unittest.TestCase):
         script = (ROOT / "UiText.js").read_text()
         result = subprocess.check_output([node, "-e", script + '\nprocess.stdout.write(sharedText("<b>text</b> & x"));'], text=True)
         self.assertEqual(result, "\u2039b\u203atext\u2039/b\u203a & x")
+
+    def notification_command(self, notification):
+        import re
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        ui = (ROOT / "UiText.js").read_text()
+        func = re.search(r"^  function notify\(n\).*?^  \}", (ROOT / "Service.qml").read_text(), re.M | re.S).group(0)
+        script = (ui + "\nvar UiText = { sharedText, notificationHeadline, notificationBody }, sent, root = { binDir: '/plugin/bin' }"
+                  "\nvar notifyComponent = { createObject: function(_, p) { sent = p.command; return {} } }\n" + func
+                  + "\nnotify(JSON.parse(process.argv[1])); process.stdout.write(JSON.stringify(sent))")
+        return json.loads(subprocess.check_output([node, "-e", script, json.dumps(notification)], text=True))
+
+    def test_notification_text_stays_literal(self):
+        for body, expected in [
+            ("one.example\n192.0.2.1:443", "one.example\n192.0.2.1:443"),
+            ("--exec", "\u2060--exec"),
+            ('<a href="https://x.example">y</a>', '\u2039a href="https://x.example"\u203ay\u2039/a\u203a'),
+            ("&lt;b&#62; &amp;lt; R&D", "&\u2060lt;b&\u2060#62; &\u2060amp;lt; R&D"),
+            ("", ""),
+        ]:
+            with self.subTest(body=body):
+                cmd = self.notification_command({"glyph": "g", "headline": "-u\nx", "body": body})
+                self.assertEqual(cmd[-2:], ["\u2060-u x", expected])
+        self.assertEqual(len(self.notification_command({"glyph": "g", "headline": "h", "body": "x" * 2000})[-1]), 1000)
+
+    def test_installed_sender_accepts_the_notification(self):
+        sender = shutil.which("omarchy-notification-send")
+        if not sender or not shutil.which("jq"):
+            self.skipTest("omarchy-notification-send or jq is not installed")
+        cmd = self.notification_command({"glyph": "g", "headline": "app \u2192 one.example", "body": "--sticky",
+                                         "actions": [["Show in log", "log"]], "subject": ["one.example", "app", ""]})
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = pathlib.Path(tmp) / "calls"
+            stub = pathlib.Path(tmp) / "busctl"
+            stub.write_text('#!/bin/sh\nprintf \'%s\\0\' "$@" > "$CAPTURE"\n')
+            stub.chmod(0o755)
+            env = {**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"], "CAPTURE": str(capture)}
+            result = subprocess.run([sender] + cmd[1:], env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sent = capture.read_text().split("\0")
+        self.assertIn("app \u2192 one.example", sent)
+        self.assertEqual(sent[sent.index("app \u2192 one.example") + 1], "\u2060--sticky")
+        self.assertIn('["/plugin/bin/netwatch-open","log","one.example","app",""]', sent)
 
     def test_accepted_domain_matching_has_token_boundaries(self):
         analysis = runpy.run_path(str(ROOT / "bin/netwatch-analyze"))
