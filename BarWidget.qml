@@ -60,7 +60,7 @@ Panel {
   property string logCursorKey: ""
   property string inspectedKey: ""
   property string aiRange: "24h"
-  property string reviewView: "findings"   // findings | blocked | accepted | cves
+  property string reviewView: "findings"   // findings | blocked | lists | accepted | cves
   property bool showHandled: false         // also list findings you accepted or blocked
   readonly property int openCount: allFindings.length - handledCount
   // "open": findings left to handle · "handled": you dealt with all of them · "normal": none found
@@ -127,11 +127,11 @@ Panel {
   // Blocked were tabs or views of their own and still work as names.
   function showTab(name) {
     if (name === "log") logScope = null  // IPC / notification navigation isn't a live-row drill-in.
-    var views = { analyse: "findings", findings: "findings", cves: "cves", blocked: "blocked", accepted: "accepted" }
+    var views = { analyse: "findings", findings: "findings", cves: "cves", blocked: "blocked", lists: "lists", accepted: "accepted" }
     if (Object.prototype.hasOwnProperty.call(views, name)) {
       tab = "security"
       reviewView = views[name]
-      if (name === "blocked" && svc) svc.refreshBlocked()
+      if ((name === "blocked" || name === "lists") && svc) svc.refreshBlocked()
     } else if (tabOrder.indexOf(name) >= 0) tab = name
   }
 
@@ -1651,6 +1651,7 @@ Panel {
           options: [
             { value: "findings", label: "Review" + (root.openCount > 0 ? " (" + root.openCount + ")" : "") },
             { value: "blocked", label: "Blocked (" + (root.svc ? Object.keys(root.svc.blocklist).length + root.svc.appRules.length : 0) + ")" },
+            { value: "lists", label: "Lists (" + (root.svc ? root.svc.listConfig.enabled.length : 0) + ")" },
             { value: "accepted", label: "Accepted (" + (root.svc ? root.svc.accepted.length : 0) + ")" },
             { value: "cves", label: "CVEs" }
           ]
@@ -1660,7 +1661,7 @@ Panel {
           fontSize: Style.font.bodySmall
           onChanged: function(v) {
             root.reviewView = v
-            if (v === "blocked" && root.svc) root.svc.refreshBlocked()
+            if ((v === "blocked" || v === "lists") && root.svc) root.svc.refreshBlocked()
           }
         }
 
@@ -1765,7 +1766,7 @@ Panel {
 
 
           HelperNotice {
-            visible: root.blockHelperMissing && (root.reviewView === "blocked" || root.reviewView === "findings")
+            visible: (root.blockHelperMissing || (root.reviewView === "lists" && !!root.svc && !root.svc.listHelperInstalled)) && (root.reviewView === "lists" || root.reviewView === "blocked" || root.reviewView === "findings")
             title: "Blocking is not set up"
             detail: "Blocking a domain for every program needs the optional helpers. "
               + "They also give Connections the name each app looked up."
@@ -1773,7 +1774,7 @@ Panel {
 
           Text {
             textFormat: Text.PlainText
-            visible: (root.reviewView === "blocked" || root.reviewView === "findings") && text !== ""
+            visible: (root.reviewView === "blocked" || root.reviewView === "lists" || root.reviewView === "findings") && text !== ""
             width: parent.width
             wrapMode: Text.Wrap
             text: root.svc && !root.blockHelperMissing && root.svc.blockError !== "" ? "Block failed: " + root.svc.blockError : ""
@@ -2272,6 +2273,113 @@ Panel {
                 Hint {
                   visible: !!root.svc && Object.keys(root.svc.blocklist).length > 0
                   text: "Blocked for every program through /etc/hosts. A browser with secure DNS gets around it, and a new subdomain needs blocking again."
+                }
+              }
+
+              // ---------- Lists ----------
+              Column {
+                visible: root.reviewView === "lists"
+                width: parent.width
+                spacing: Style.space(10)
+
+                Repeater {
+                  model: root.svc ? root.svc.blockLists : []
+                  Column {
+                    id: listRow
+                    required property var modelData
+                    readonly property bool on: root.svc.listConfig.enabled.indexOf(modelData.id) >= 0
+                    readonly property var info: root.svc.listStatus.lists[modelData.id] || null
+                    width: parent.width
+                    spacing: Style.space(2)
+                    SettingRow {
+                      label: listRow.modelData.name
+                      enabled: !!root.svc && root.svc.listHelperInstalled && !root.svc.blockBusy
+                      opacity: enabled ? 1 : 0.5
+                      SettingToggle {
+                        checked: listRow.on
+                        onToggled: root.svc.changeList(listRow.on ? "off" : "on", listRow.modelData.id)
+                      }
+                    }
+                    Hint {
+                      text: listRow.modelData.about + (listRow.on && listRow.info
+                        ? "\n" + Number(listRow.info.entries).toLocaleString(Qt.locale("en_US"), "f", 0) + " domains · updated " + root.clock(listRow.info.updated)
+                          + " · " + listRow.info.blocked + " blocked since it started" : "")
+                    }
+                  }
+                }
+
+                Caption {
+                  visible: root.svc && root.svc.listConfig.enabled.length > 0
+                  topPadding: Style.space(4)
+                  text: root.svc && root.svc.listStatus.recent.length > 0 ? "LATEST BLOCKED BY A LIST" : "NOTHING BLOCKED BY A LIST YET"
+                }
+                Repeater {
+                  model: root.svc && root.reviewView === "lists" ? root.svc.listStatus.recent.slice(0, 40) : []
+                  Item {
+                    id: hitRow
+                    required property var modelData
+                    width: parent.width
+                    implicitHeight: Math.max(hitText.implicitHeight, hitAllow.implicitHeight)
+                    Text {
+                      id: hitText
+                      textFormat: Text.PlainText
+                      anchors.left: parent.left
+                      anchors.right: hitAllow.left
+                      anchors.rightMargin: Style.space(8)
+                      anchors.verticalCenter: parent.verticalCenter
+                      elide: Text.ElideRight
+                      text: root.clock(hitRow.modelData.last) + "   " + hitRow.modelData.name + "   " + hitRow.modelData.n + "×"
+                      color: root.fg
+                      opacity: 0.75
+                      font.family: root.uiFont
+                      font.pixelSize: Style.font.bodySmall
+                    }
+                    SmallButton {
+                      id: hitAllow
+                      anchors.right: parent.right
+                      text: "Always allow"
+                      enabled: !root.svc.blockBusy
+                      tooltipText: "Never block this name or names under it (asks for your password)"
+                      onClicked: root.svc.changeList("allow", hitRow.modelData.name)
+                    }
+                  }
+                }
+
+                Caption {
+                  visible: root.svc && root.svc.listConfig.allow.length > 0
+                  topPadding: Style.space(4)
+                  text: "ALWAYS ALLOWED"
+                }
+                Repeater {
+                  model: root.svc ? root.svc.listConfig.allow : []
+                  Item {
+                    id: allowRow
+                    required property var modelData
+                    width: parent.width
+                    implicitHeight: allowRemove.implicitHeight
+                    Text {
+                      textFormat: Text.PlainText
+                      anchors.left: parent.left
+                      anchors.right: allowRemove.left
+                      anchors.verticalCenter: parent.verticalCenter
+                      elide: Text.ElideRight
+                      text: String(allowRow.modelData)
+                      color: root.fg
+                      font.family: root.uiFont
+                      font.pixelSize: Style.font.bodySmall
+                    }
+                    SmallButton {
+                      id: allowRemove
+                      anchors.right: parent.right
+                      text: "Remove"
+                      enabled: !root.svc.blockBusy
+                      onClicked: root.svc.changeList("disallow", String(allowRow.modelData))
+                    }
+                  }
+                }
+
+                Hint {
+                  text: "For every program. A site that breaks: find its name above and allow it. A browser with secure DNS gets around the lists."
                 }
               }
 

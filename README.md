@@ -61,6 +61,7 @@ Built for the Omarchy 4.6 shell. The interface is in English.
 | **Security · Review** | An AI review of the last 1h / 24h / 7d: a verdict, a summary, findings with severity, evidence and a concrete next step, and trackers/telemetry. |
 | **Security · CVEs** | The CISA Known-Exploited feed with your watchlist first, plus NVD search by product or score. Per CVE: **Scan this machine** (a read-only comparison of installed package versions), **Ask AI** for a plain-language assessment, and a link to the NVD entry with the vendor advisories. Nothing is probed, tested or run against any machine. |
 | **Act on findings** | **Accept** (future reviews stop reporting it), **Block** its domain system-wide, or **Ask AI** what blocking would break and what the alternatives are. |
+| **Blocklists** | Switches for three lists by [HaGeZi](https://github.com/hagezi/dns-blocklists): ads and trackers, malware and phishing, TikTok trackers. Off by default. |
 | **Blocking for one app** | Block one destination, or the whole network, for a single program; everything else keeps working. |
 | **Blocking** | Domain blocking for every program, with **attempt counters per app** via a sinkhole. Unblock any time; a manual block field too. |
 | **Search & filter** | Search by app, domain, vendor, country, IP, or port in Overview, Connections, Log, and Map. Clicking an app filters traffic; opening Log from a notification applies its filter to Log only. |
@@ -228,6 +229,9 @@ does. It requires systemd-resolved to be running and `nft` (package
 | `/etc/systemd/system/omarchy-netwatch-dns.service` | the DNS helper, enabled and started |
 | `/etc/systemd/system/omarchy-netwatch-block.service` | re-applies your blocklist at boot; enabled, and only does something once `/etc/omarchy-netwatch/blocklist.json` exists |
 | `/usr/local/lib/omarchy-netwatch/netwatch-apps`, `netwatch_apps.bpf.o` | the per-app helper and its eBPF program, compiled from `bpf/` during the install (needs `clang` and `libbpf`; skipped without them, or if the kernel fails its self test) |
+| `/usr/local/lib/omarchy-netwatch/netwatch-lists` | the blocklist filter, its download and its switches |
+| `/etc/systemd/system/omarchy-netwatch-lists.socket`, `.service`, `-fetch.service`, `-fetch.timer` | the filter and its weekly download, run by the system user `omarchy-netwatch`; not enabled until you switch a list on |
+| `/usr/share/polkit-1/actions/org.omarchy.netwatch.lists.policy` | the same password rule for `netwatch-lists` |
 | `/etc/systemd/system/omarchy-netwatch-apps.service` | enforces the per-app rules; enabled and started |
 | `/usr/share/polkit-1/actions/org.omarchy.netwatch.apps.policy` | the same password rule for `netwatch-apps` |
 | `/usr/share/polkit-1/actions/org.omarchy.netwatch.block.policy` | polkit action `org.omarchy.netwatch.block`: lets the active local user run `netwatch-block` through `pkexec` after the admin password, asked for every change (`auth_admin`, never remembered) |
@@ -302,6 +306,21 @@ isn't running, connections are simply refused: still blocked.
 - **Limits:** browsers with *secure DNS* (DNS-over-HTTPS) bypass `/etc/hosts`;
   a subdomain Netwatch never saw isn't covered until you block again (no
   wildcards in `/etc/hosts`).
+
+### Blocklists
+
+**Security > Lists** has a switch per list. Switching one on downloads it from
+GitHub (HaGeZi's lists, GPL-3.0; not part of this plugin) and then once a week.
+Each change asks for the admin password.
+
+The filter is a systemd-resolved hook (`io.systemd.Resolve.Hook`, systemd 259
+or later): resolved asks it before each lookup, and a name on a list, or under
+one, doesn't exist. Your DNS servers, a VPN or Tailscale stay as they are. If
+the filter stops, lookups go on without it. **Always allow** exempts a domain
+and the names under it. The names blocked lately are kept in memory only
+(`/run/omarchy-netwatch-lists/status.json`, your user group only).
+
+Not covered: programs with their own DNS, such as a browser with secure DNS.
 
 ### Blocking for one app
 
