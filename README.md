@@ -467,7 +467,7 @@ tab open in your browser.
   `omarchy-shell jvdp.netwatch block` command is open to those) can make the
   password dialog appear, but cannot change the blocklist without you.
 - **The installer runs from your plugin folder.** `sudo` executes
-  `bin/netwatch-install-helpers` and copies two scripts from there, so those
+  `bin/netwatch-install-helpers` and copies the helper scripts from there (and compiles `bpf/`), so those
   files are only as trustworthy as your home folder at that moment: read them
   before you run it, as with any script you give root.
 - **Untrusted text stays text.** Network metadata and AI replies are rendered
@@ -477,7 +477,13 @@ tab open in your browser.
   working directory with tools, MCP and local settings disabled) or local
   Ollama (direct loopback, bypassing proxies). Other agent adapters fail closed,
   including previously configured backends. No review may grant an agent access
-  to local tools or files.
+  to local tools or files. The one exception is *Inspect with agent*, which you
+  choose per connection: it opens your default Omarchy agent, which can run
+  commands (see [Privacy and network](#privacy-and-network)).
+- **Per-app blocking and lists have a password prompt per change too.** The
+  per-app service keeps only the capabilities it needs to load its eBPF program
+  and close connections. The list filter and its download run as a system user
+  without privileges; the filter has no network.
 - **CVE checks are read-only.** The scan compares package versions; nothing is
   sent to, or run against, the software it reports on.
 
@@ -614,7 +620,7 @@ workflow in [AGENTS.md](AGENTS.md).
 | `bin/netwatch-update-db` | Downloads the DB-IP Lite databases |
 | `bin/netwatch-dns-helper` | DNS helper (root system service) |
 | `bin/netwatch-block` | Block helper: `/etc/hosts` section and nftables sinkhole (root via pkexec) |
-| `bin/netwatch-install-helpers` | Installs/removes both helpers, services and the polkit action |
+| `bin/netwatch-install-helpers` | Installs/removes the helpers, services and polkit actions |
 | `tests/` | Offline unit tests (`python3 -B -m unittest discover -s tests`) |
 | `tools/make-worldmap.py` | Regenerates `WorldMap.js` from Natural Earth data |
 
