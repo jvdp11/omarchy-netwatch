@@ -53,7 +53,7 @@ Built for the Omarchy 4.6 shell. The interface is in English.
 |---|---|
 | **Bar** | `↓1.2M ↑80K`, a mini graph, or just an icon (right-click cycles). A dot when an alert or an open finding is waiting, a warning sign when the collector has a problem. Tooltip with speeds, connection count and today's totals. |
 | **Overview** | Current speed, today's totals, a dot-matrix traffic chart (5m · 30m · 1h · 4h · 12h · 24h), and app and destination cards with live download/upload bars. Hover the chart for details. |
-| **Connections** | One row per app; open it for its destinations, with how many connections each stands for: domain, port, city/country, vendor, live speed and data. Sort by app or by traffic. Right-click a destination to add its domain to the blocklist for every program, or for that program only. Open it for addresses, ASN, process and where the name came from, and to show it in the log, block its domain or copy it. |
+| **Connections** | One row per app; open it for its destinations, with how many connections each stands for: domain, port, city/country, vendor, live speed and data. Sort by app or by traffic. Right-click a destination to add its domain to the blocklist for every program, or for that program only, or to have your default Omarchy agent inspect it. Open it for addresses, ASN, process and where the name came from, and to show it in the log, block its domain or copy it. |
 | **Log** | Local SQLite history (30 days). See per-app and per-destination totals, first-seen destinations, and recent connections with TCP/UDP badges over 1h / 24h / 7d / 30d. Open a recent row to inspect the recorded endpoint and traffic. |
 | **Alerts** | After a 24-hour learning period: *"Zen → tracker.example (US · Fastly)"*, rate-limited and bundled, with buttons to show it in the log, block the domain or mute the app. Also when a blocked domain is tried (once a day per domain), when a review finishes while the panel is closed, and when the collector or the DNS helper stops. |
 | **Unusual upload** | *"rclone uploaded 480 MB"*: an app that sends more than a limit you pick (50 MB, 200 MB, 1 GB) within ten minutes, and at least three times the most it ever sent in ten minutes before. The first day only learns. TCP to outside your network; UDP/QUIC has no byte counters. |
@@ -433,12 +433,17 @@ Every outbound call the plugin makes:
 | `https://services.nvd.nist.gov/rest/json/cves/2.0` | CVE searches and lookups in the CVE tab | the CVE id or your search term |
 | your DNS resolver (reverse lookup, then a forward lookup to confirm it) | when a connection's address has no name from the DNS helper; off with *Reverse DNS for unnamed addresses* in Settings | the IP address, then the name it returned |
 | Claude (`claude -p`) | On-demand AI actions using Claude, or a review with Haiku triage enabled | the relevant context, including app names, domains or bare IP addresses, vendors, ports and volumes; for a CVE, its text and reported package versions |
+| your default Omarchy agent | *Inspect with agent* in the right-click menu; opens in its own window | the program's path, name and process ids, and the domain, addresses, ports and vendor (for an app: up to 40 destinations). The agent then looks things up itself |
 | Ollama at `127.0.0.1:11434` | On-demand AI actions using Ollama; Netwatch connects directly, without proxies or redirects | the relevant context goes to the local daemon; Ollama may download a model or use a cloud model depending on its configuration |
 
 App names in that context are whatever the program calls itself (a Teams
 profile title, the folder of a script), and names and CVE texts come from the
 network: a hostile one can try to steer the model. The reply is only ever
 shown as text, and nothing is blocked, run or accepted without you.
+
+*Inspect with agent* is different: Omarchy starts its agent without permission
+prompts, so it can run commands. The prompt tells it to only look, and gives
+the names as cleaned, untrusted data, but a prompt is not a sandbox.
 
 There is no telemetry and no other network access. Links you click in the CVE
 tab open in your browser.
