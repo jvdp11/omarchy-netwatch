@@ -34,6 +34,62 @@ assert.deepEqual(liveShares(invalid, peak), [0, 0]);
 assert.deepEqual(liveShares(mixed, peakLiveRate([])), [0, 0]);
 """)
 
+    def test_connections_nest_under_their_app(self):
+        self.run_js(["addOnce", "connRows", "byActivity", "foldKey", "appOpen", "toggleApp", "connTree"], r"""
+let connSort = 'app', connFiltered = false, foldedApps = {};
+const syncConnModel = () => {};
+const visibleConns = [
+  {app: 'zed', domain: 'a.example', ip: '192.0.2.1', proto: 'tcp', rx: 5, tx: 0, exe: '/usr/bin/zed'},
+  {app: 'zed', domain: 'b.example', ip: '192.0.2.2', proto: 'udp', rxRate: 9, exe: '/usr/bin/zed'},
+  {app: 'curl', ip: '192.0.2.3', proto: 'tcp', rx: 1, exe: '/usr/bin/curl'},
+  {app: 'curl', ip: '192.0.2.4', proto: 'tcp', rx: 1, exe: '/opt/curl', local: true}];
+const show = () => connTree(connRows()).map(r => r.head ? r.app + ':' + r.dests : r.dest);
+assert.deepEqual(show(), ['curl:2', 'zed:2']);
+toggleApp('zed');
+assert.deepEqual(show(), ['curl:2', 'zed:2', 'a.example', 'b.example']);
+connSort = 'traffic';
+assert.deepEqual(show(), ['zed:2', 'b.example', 'a.example', 'curl:2']);
+const rows = connTree(connRows());
+assert.deepEqual([rows[0].n, rows[0].rx, rows[0].rxRate, rows[0].exe, rows[0].counted], [2, 5, 9, '/usr/bin/zed', true]);
+assert.equal(rows[3].exe, '');       // two programs under one name: no block for "the" program
+assert.equal(rows[3].lanOnly, false);
+for (const r of rows) assert.deepEqual(Object.keys(r).sort(), Object.keys(rows[0]).sort());
+connFiltered = true;                 // a search opens everything, and is folded on its own
+assert.equal(show().length, 6);
+toggleApp('zed');
+assert.equal(show().length, 4);
+connFiltered = false;
+assert.equal(show().length, 4);
+toggleApp('constructor');
+assert.equal(appOpen('toString'), false);
+""")
+
+    def test_right_click_menu(self):
+        self.run_js(["appTarget", "connActions"], r"""
+const calls = [], log = name => (...args) => calls.push([name, ...args]);
+let rule = null, blocked = false;
+const UiText = {sharedText: String}, toggleApp = log('toggle'), copy = log('copy'), showConnectionInLog = log('log');
+const svc = {blockHelperInstalled: true, appHelperInstalled: true, programOf: e => e.split('/').pop(),
+  siteOf: d => d.split('.').slice(-2).join('.'), isBlocked: () => blocked, appRule: () => rule,
+  block: log('block'), unblock: log('unblock'), blockApp: log('blockApp'), unblockApp: log('unblockApp')};
+const m = {head: false, app: 'x.com', exe: '/usr/lib/chromium/chromium', kind: 'domain', dest: 'cdn.ads.example',
+  domain: 'cdn.ads.example', domainSource: 'dns', ips: '192.0.2.1', allIps: '192.0.2.1 192.0.2.2', lanOnly: false};
+let menu = connActions(m);
+assert.deepEqual(menu.map(a => a.text), ['Block ads.example for every program', 'Block ads.example for chromium only',
+  'Block all of chromium', 'Show in log', 'Copy name and addresses']);
+menu.forEach(a => a.run());
+assert.deepEqual(calls.map(c => c[0]), ['block', 'blockApp', 'blockApp', 'log', 'copy']);
+assert.deepEqual(calls[0].slice(1), ['ads.example', 'from Connections']);
+assert.deepEqual(calls[1].slice(1), [m.exe, 'domain', 'ads.example', ['192.0.2.1', '192.0.2.2']]);
+blocked = true; rule = {id: 'r1'}; calls.length = 0;
+connActions(m).slice(0, 3).forEach(a => { assert.ok(a.on && a.text.startsWith('Unblock')); a.run(); });
+assert.deepEqual(calls, [['unblock', 'ads.example'], ['unblockApp', 'r1'], ['unblockApp', 'r1']]);
+rule = null;
+assert.deepEqual(connActions({...m, domain: '', dest: 'Example Org', kind: 'org', exe: '', lanOnly: true}).map(a => a.text),
+  ['Copy name and addresses']);
+assert.deepEqual(connActions({...m, head: true}).map(a => a.text), ['Block all of chromium', 'Show destinations']);
+""")
+
     def test_exact_drill_in_and_broad_navigation(self):
         self.run_js(["addOnce", "connRows", "showConnectionInLog", "showInLog", "showTab",
                      "clearLogDestination", "setAppFilter", "setSearchFilter"], r"""

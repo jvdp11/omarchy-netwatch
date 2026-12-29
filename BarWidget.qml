@@ -49,6 +49,7 @@ Panel {
   property string selectedApp: ""
   property string expanded: ""
   property string connSort: "app"          // app | traffic
+  property var foldedApps: ({})            // app -> opened by hand (true) or closed (false); see appOpen
   property int cursor: -1                  // the row the keyboard is on, in tabs that have rows
   property string cursorGid: ""            // ...and which connection row that is, as rows come and go
   property string logRange: "24h"
@@ -431,8 +432,106 @@ Panel {
       : function(a, b) { return a.app.localeCompare(b.app) || a.dest.localeCompare(b.dest) || a.kind.localeCompare(b.kind) })
   }
 
+  // While you search or filter, apps start open (you want to see what matched);
+  // otherwise closed. The two are remembered apart.
+  readonly property bool connFiltered: query !== "" || selectedApp !== ""
+  function foldKey(app) { return (connFiltered ? "filtered " : "all ") + app }
+  function appOpen(app) {
+    var key = foldKey(app)
+    return Object.prototype.hasOwnProperty.call(foldedApps, key) ? foldedApps[key] : connFiltered
+  }
+  function toggleApp(app) {
+    var next = Object.assign({}, foldedApps)
+    next[foldKey(app)] = !appOpen(app)
+    foldedApps = next
+    syncConnModel()
+  }
+
+  // The list as shown: a row per app, and under an open one its destinations.
+  // Every row has the same fields, as a ListModel needs.
+  function connTree(rows) {
+    var heads = Object.create(null), order = []
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i]
+      var h = heads[r.app]
+      if (!h) {
+        h = heads[r.app] = Object.assign({}, r, {
+          head: true, gid: "app " + r.app, dests: 0, unfolded: appOpen(r.app), kind: "", dest: "", domain: "", domainSource: "",
+          org: "", asn: "", city: "", cc: "", country: "", place: "", ips: "", allIps: "", ports: "", pids: "",
+          n: 0, rx: 0, tx: 0, rxRate: 0, txRate: 0, counted: false
+        })
+        h.rows = []
+        order.push(h)
+      }
+      h.rows.push(Object.assign({}, r, { head: false, dests: 0, unfolded: false }))
+      h.dests += 1
+      h.n += r.n
+      h.rx += r.rx; h.tx += r.tx
+      h.rxRate += r.rxRate; h.txRate += r.txRate
+      h.age = Math.max(h.age, r.age)
+      h.counted = h.counted || r.counted
+      h.udp = h.udp || r.udp
+      h.lanOnly = h.lanOnly && r.lanOnly
+      if (r.exe !== h.exe) h.exe = ""   // several programs under one name
+    }
+    if (connSort === "traffic") order.sort(function(a, b) { return byActivity(a, b) || a.app.localeCompare(b.app) })
+    var out = []
+    for (var j = 0; j < order.length; j++) {
+      var children = order[j].rows
+      delete order[j].rows
+      out.push(order[j])
+      if (order[j].unfolded) out = out.concat(children)
+    }
+    return out
+  }
+
+  // What blocking a row for its own program means. A looked-up name is followed
+  // as its addresses change; without one, it is these addresses.
+  function appTarget(m) {
+    return m.domain !== "" && m.domainSource === "dns" && svc
+      ? { kind: "domain", dest: svc.siteOf(m.domain) } : { kind: "ips", dest: m.dest }
+  }
+
+  // The right-click menu of a row: [{ text, on, run }], "on" for what is already so.
+  function connActions(m) {
+    var out = []
+    if (!svc) return out
+    var program = m.exe !== "" ? UiText.sharedText(svc.programOf(m.exe)) : ""
+    if (!m.head) {
+      var site = m.domain !== "" ? svc.siteOf(m.domain) : ""
+      if (svc.blockHelperInstalled && site !== "") {
+        var blocked = svc.isBlocked(site)
+        out.push({ text: (blocked ? "Unblock " : "Block ") + UiText.sharedText(site) + " for every program", on: blocked,
+          run: function() { if (blocked) svc.unblock(site); else svc.block(site, "from Connections") } })
+      }
+      if (svc.appHelperInstalled && program !== "") {
+        var t = appTarget(m), rule = svc.appRule(m.exe, t.kind, t.dest)
+        out.push({ text: (rule ? "Unblock " : "Block ") + UiText.sharedText(t.dest) + " for " + program + " only", on: !!rule,
+          run: function() { if (rule) svc.unblockApp(rule.id); else svc.blockApp(m.exe, t.kind, t.dest, m.allIps.split(" ")) } })
+      }
+    }
+    if (svc.appHelperInstalled && program !== "") {
+      var all = svc.appRule(m.exe, "all", "")
+      out.push({ text: (all ? "Unblock all of " : "Block all of ") + program, on: !!all,
+        run: function() { if (all) svc.unblockApp(all.id); else svc.blockApp(m.exe, "all", "", []) } })
+    }
+    if (m.head) {
+      out.push({ text: m.unfolded ? "Close" : "Show destinations", on: false, run: function() { toggleApp(m.app) } })
+      return out
+    }
+    if (!m.lanOnly) out.push({ text: "Show in log", on: false, run: function() { showConnectionInLog(m.app, m.kind, m.dest) } })
+    out.push({ text: "Copy name and addresses", on: false,
+      run: function() { copy([m.domain, m.ips].filter(function(v) { return v !== "" }).join(" ")) } })
+    return out
+  }
+
+  function activateConn(m) {
+    if (m.head) toggleApp(m.app)
+    else expanded = expanded === m.gid ? "" : m.gid
+  }
+
   function syncConnModel() {
-    var list = connRows()
+    var list = connTree(connRows())
     var want = Object.create(null)
     for (var i = 0; i < list.length; i++) want[list[i].gid] = true
     for (var r = connModel.count - 1; r >= 0; r--)
@@ -458,11 +557,13 @@ Panel {
 
   onVisibleConnsChanged: if (opened && tab === "connections") syncConnModel()
   onConnSortChanged: syncConnModel()
+  onConnFilteredChanged: if (opened && tab === "connections") syncConnModel()
   readonly property bool settingsActive: opened && tab === "settings"
   onSettingsActiveChanged: if (settingsActive && svc) svc.refreshSettingsStatus()
   onTabChanged: {
     cursor = -1
     cursorGid = ""
+    connMenu.close()
     if (tab === "connections") syncConnModel()
   }
   // A bar that goes away with its panel open (monitor unplugged) must not stay counted.
@@ -580,8 +681,7 @@ Panel {
     var i = tab === "log" ? logCursorIndex : cursor
     if (i < 0 || i >= cursorCount()) return
     if (tab === "connections") {
-      var gid = connModel.get(cursor).gid
-      expanded = expanded === gid ? "" : gid
+      activateConn(connModel.get(cursor))
       return
     }
     if (tab === "log" && i >= logApps.length) {
@@ -727,6 +827,62 @@ Panel {
       onActivateRequested: root.activateCursor()
       onDeleteRequested: if (root.tab === "log" && !root.typing) root.clearLogDestination()
       onTextKey: function(text) { root.typed(text) }
+
+      // Right-click menu of a connection. It keeps a copy of the row, which may
+      // be gone or moved by the time you choose.
+      QQC.Popup {
+        id: connMenu
+        property var actions: []
+        padding: Style.space(4)
+        popupType: QQC.Popup.Item
+        closePolicy: QQC.Popup.CloseOnEscape | QQC.Popup.CloseOnPressOutside
+
+        function show(m, item, mx, my) {
+          var copyOf = {}
+          for (var name of ["head", "unfolded", "app", "exe", "kind", "dest", "domain", "domainSource", "ips", "allIps", "lanOnly"])
+            copyOf[name] = m[name]
+          actions = root.connActions(copyOf)
+          if (actions.length === 0) return
+          var at = item.mapToItem(keyCatcher, mx, my)
+          x = Math.max(0, Math.min(at.x, keyCatcher.width - implicitWidth))
+          y = at.y + implicitHeight <= keyCatcher.height ? at.y : Math.max(0, at.y - implicitHeight)
+          open()
+        }
+
+        background: Rectangle {
+          color: Commons.Color.popups.background
+          border.color: Commons.Color.popups.border
+          border.width: 1
+          radius: root.rad
+        }
+        contentItem: Column {
+          id: connMenuRows
+          // As wide as the longest row, within the panel.
+          width: implicitWidth
+          Repeater {
+            id: connMenuRepeater
+            model: connMenu.actions
+            PopupMenuRow {
+              required property var modelData
+              width: connMenu.rowWidth
+              text: modelData.text
+              checked: modelData.on
+              onTriggered: {
+                connMenu.close()
+                modelData.run()
+              }
+            }
+          }
+        }
+        readonly property real rowWidth: {
+          var widest = Style.space(160)
+          for (var i = 0; i < connMenuRepeater.count; i++) {
+            var line = connMenuRepeater.itemAt(i)
+            if (line) widest = Math.max(widest, line.contentWidth)
+          }
+          return Math.min(widest, keyCatcher.width - Style.space(8))
+        }
+      }
 
       Column {
         id: column
@@ -1075,7 +1231,7 @@ Panel {
 
 
         // ================= Connections =================
-        // One row per app and destination, with how many connections it stands for.
+        // One row per app; open it for a row per destination, with how many connections it stands for.
         Column {
           visible: root.tab === "connections"
           width: parent.width
@@ -1119,11 +1275,20 @@ Panel {
             }
           }
 
+          Hint {
+            id: connBlockError
+            visible: !!root.svc && root.svc.blockError !== ""
+            color: root.alertColor
+            opacity: 1
+            text: visible ? "Block failed: " + root.svc.blockError : ""
+          }
+
           ListView {
             id: connList
             width: parent.width
             height: Math.min(Style.space(420), Math.max(Style.space(100),
               panel.room - search.height - connHead.height - column.spacing - parent.spacing
+              - (connBlockError.visible ? connBlockError.height + parent.spacing : 0)
               - (connHelperNotice.visible ? connHelperNotice.height + parent.spacing : 0)))
             clip: true
             spacing: Style.space(2)
@@ -1135,7 +1300,7 @@ Panel {
               id: row
               required property var model
               required property int index
-              readonly property bool open: root.expanded === model.gid
+              readonly property bool open: !model.head && root.expanded === model.gid
               readonly property bool live: (model.rxRate + model.txRate) > 0
               readonly property string site: model.domain !== "" && root.svc ? root.svc.siteOf(model.domain) : ""
               width: connList.width - Style.space(12)
@@ -1148,7 +1313,11 @@ Panel {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.expanded = row.open ? "" : row.model.gid
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                onClicked: function(mouse) {
+                  if (mouse.button === Qt.RightButton) connMenu.show(row.model, rowMouse, mouse.x, mouse.y)
+                  else root.activateConn(row.model)
+                }
               }
 
               Column {
@@ -1168,11 +1337,11 @@ Panel {
                     textFormat: Text.PlainText
                     width: Style.space(150)
                     elide: Text.ElideRight
-                    text: row.model.app
+                    text: row.model.head ? (row.model.unfolded ? "▾ " : "▸ ") + row.model.app : ""
                     color: root.fg
-                    opacity: 0.75
                     font.family: root.uiFont
                     font.pixelSize: Style.font.bodySmall
+                    font.bold: true
                   }
                   Column {
                     width: parent.width - Style.space(150) - Style.space(40) - Style.space(170) - parent.spacing * 3
@@ -1180,15 +1349,17 @@ Panel {
                       textFormat: Text.PlainText
                       width: parent.width
                       elide: Text.ElideMiddle
-                      text: row.model.dest
-                      color: row.live ? root.accentColor : root.fg
+                      text: row.model.head ? row.model.dests + (row.model.dests === 1 ? " destination" : " destinations") : row.model.dest
+                      opacity: row.model.head ? 0.6 : 1
+                      color: row.live && !row.model.head ? root.accentColor : root.fg
                       font.family: root.uiFont
                       font.pixelSize: Style.font.bodySmall
-                      font.bold: row.live
+                      font.bold: row.live && !row.model.head
                     }
                     // Port first: it is the part that must not be cut off.
                     Text {
                       textFormat: Text.PlainText
+                      visible: !row.model.head
                       width: parent.width
                       elide: Text.ElideRight
                       text: [row.model.ports, row.model.place, row.model.domain !== "" ? row.model.org : ""]
@@ -1280,9 +1451,9 @@ Panel {
                   spacing: Style.space(6)
                   bottomPadding: Style.space(2)
                   readonly property string program: root.svc ? UiText.sharedText(root.svc.programOf(row.model.exe)) : ""
-                  // A looked-up name is followed as its addresses change; without one, block these addresses.
-                  readonly property string kind: row.site !== "" && row.model.domainSource === "dns" ? "domain" : "ips"
-                  readonly property string dest: kind === "domain" ? row.site : row.model.dest
+                  readonly property var target: root.appTarget(row.model)
+                  readonly property string kind: target.kind
+                  readonly property string dest: target.dest
                   readonly property bool blocked: !!root.svc && root.svc.appRules.length > 0
                     && root.svc.appRule(row.model.exe, kind, dest) !== null
                   readonly property bool allBlocked: !!root.svc && root.svc.appRules.length > 0
@@ -1306,10 +1477,6 @@ Panel {
                       : "No network at all for " + row.model.exe + ", and everything that runs in it (asks for your password)"
                     onClicked: appBlock.allBlocked ? root.showTab("blocked") : root.svc.blockApp(row.model.exe, "all", "", [])
                   }
-                }
-                Hint {
-                  visible: row.open && !!root.svc && root.svc.blockError !== ""
-                  text: visible ? "Block failed: " + root.svc.blockError : ""
                 }
               }
             }
@@ -2321,8 +2488,8 @@ Panel {
                     width: parent.width
                     implicitHeight: Math.max(hitText.implicitHeight, hitAllow.implicitHeight)
                     Text {
-                      id: hitText
                       textFormat: Text.PlainText
+                      id: hitText
                       anchors.left: parent.left
                       anchors.right: hitAllow.left
                       anchors.rightMargin: Style.space(8)

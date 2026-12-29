@@ -145,6 +145,7 @@ class FlowStateTests(unittest.TestCase):
         enrich.db_status.return_value = "missing"
         apps = Mock()
         apps.name.return_value = "test"
+        apps.exe.return_value = "/usr/bin/test"
         mocks = {"time": clock, "Enricher": lambda: enrich, "Log": lambda _: log,
                  "Sink": lambda: Mock(drain=lambda: []), "Blocklist": Mock(),
                  "CommandReader": lambda: Mock(poll=lambda: []), "Apps": lambda: apps,
