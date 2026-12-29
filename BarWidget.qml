@@ -528,9 +528,8 @@ Panel {
       + "(for every program, or for this one only) and what that would break."
   }
 
-  // --pick: without a default agent, Omarchy offers the choice and puts the prompt on the clipboard.
   function inspectWithAgent(m) {
-    Quickshell.execDetached(["omarchy-agent", "--pick", "--prompt", inspectPrompt(m)])
+    Quickshell.execDetached([svc.binDir + "/netwatch-open", "inspect", inspectPrompt(m)])
     root.close()
   }
 
