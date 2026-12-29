@@ -61,6 +61,7 @@ Built for the Omarchy 4.6 shell. The interface is in English.
 | **Security · Review** | An AI review of the last 1h / 24h / 7d: a verdict, a summary, findings with severity, evidence and a concrete next step, and trackers/telemetry. |
 | **Security · CVEs** | The CISA Known-Exploited feed with your watchlist first, plus NVD search by product or score. Per CVE: **Scan this machine** (a read-only comparison of installed package versions), **Ask AI** for a plain-language assessment, and a link to the NVD entry with the vendor advisories. Nothing is probed, tested or run against any machine. |
 | **Act on findings** | **Accept** (future reviews stop reporting it), **Block** its domain system-wide, or **Ask AI** what blocking would break and what the alternatives are. |
+| **Blocking for one app** | Block one destination, or the whole network, for a single program; everything else keeps working. |
 | **Blocking** | Domain blocking for every program, with **attempt counters per app** via a sinkhole. Unblock any time; a manual block field too. |
 | **Search & filter** | Search by app, domain, vendor, country, IP, or port in Overview, Connections, Log, and Map. Clicking an app filters traffic; opening Log from a notification applies its filter to Log only. |
 
@@ -226,6 +227,9 @@ does. It requires systemd-resolved to be running and `nft` (package
 | `/usr/local/lib/omarchy-netwatch/` | root-owned copies of `netwatch-dns-helper` and `netwatch-block`, so root never runs a file you or a program in your home folder could change |
 | `/etc/systemd/system/omarchy-netwatch-dns.service` | the DNS helper, enabled and started |
 | `/etc/systemd/system/omarchy-netwatch-block.service` | re-applies your blocklist at boot; enabled, and only does something once `/etc/omarchy-netwatch/blocklist.json` exists |
+| `/usr/local/lib/omarchy-netwatch/netwatch-apps`, `netwatch_apps.bpf.o` | the per-app helper and its eBPF program, compiled from `bpf/` during the install (needs `clang` and `libbpf`; skipped without them, or if the kernel fails its self test) |
+| `/etc/systemd/system/omarchy-netwatch-apps.service` | enforces the per-app rules; enabled and started |
+| `/usr/share/polkit-1/actions/org.omarchy.netwatch.apps.policy` | the same password rule for `netwatch-apps` |
 | `/usr/share/polkit-1/actions/org.omarchy.netwatch.block.policy` | polkit action `org.omarchy.netwatch.block`: lets the active local user run `netwatch-block` through `pkexec` after the admin password, asked for every change (`auth_admin`, never remembered) |
 
 Created later, only when you block a domain:
@@ -298,6 +302,34 @@ isn't running, connections are simply refused: still blocked.
 - **Limits:** browsers with *secure DNS* (DNS-over-HTTPS) bypass `/etc/hosts`;
   a subdomain Netwatch never saw isn't covered until you block again (no
   wildcards in `/etc/hosts`).
+
+### Blocking for one app
+
+Open a row under **Connections**: the second row of buttons blocks that
+destination, or everything, for that program only. The rules are listed under
+**Security > Blocked**, with their attempts and an **Unblock** button. Each
+change asks for the admin password.
+
+A small eBPF program on the root cgroup (`bpf/netwatch_apps.bpf.c`) refuses the
+program's new connections and UDP sends with "operation not permitted", and
+connections that are already open are closed. The program is recognised by the
+last three parts of its executable's path, as the kernel knows it. For a
+domain, `omarchy-netwatch-apps.service` follows DNS lookups and covers each
+address the domain and its subdomains resolve to, for 24 hours after it was
+last seen. Rules are in `/etc/omarchy-netwatch/apps.json`.
+
+- **An app is an executable.** Web apps are part of their browser, and scripts
+  are part of `node` or `python3`: the button names the program that is really
+  blocked. A tool whose folder has its version in it needs a new rule after an
+  update.
+- **Domains are blocked by address.** Another site on the same address (a CDN)
+  is blocked for that program too. A program with its own secure DNS can reach
+  addresses Netwatch hasn't seen. If the name isn't from a DNS lookup, only the
+  addresses in the row are blocked.
+- **DNS still works.** Loopback is never blocked, so a program without network
+  can still look names up through systemd-resolved.
+- **It isn't a sandbox.** A program can start another one, such as `curl`, that
+  has no rule. Rules hold only while the service runs.
 
 ## AI review
 

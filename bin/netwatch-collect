@@ -318,6 +318,17 @@ class Apps:
         except (OSError, ValueError, IndexError):
             return 0
 
+    @staticmethod
+    def exe(pid):
+        """The program's file, for blocking it; "" when we may not see it."""
+        if not pid:
+            return ""
+        try:
+            path = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            return ""
+        return path if path.startswith("/") and path.isprintable() and len(path) <= 1024 else ""
+
     def name(self, pid, comm):
         if not pid:
             return comm or "system"
@@ -1019,6 +1030,7 @@ def main():
                 app_sent[dest] = app_sent.get(dest, 0) + tx_delta
             conns.append({
                 "id": key, "proto": s["proto"], "app": apps.name(s["pid"], s["comm"]), "pid": s["pid"],
+                "exe": apps.exe(s["pid"]),
                 "ip": s["rip"], "port": s["rport"], "lport": s["lport"],
                 "domain": domain, "domainSource": source, "site": site_of(domain),
                 "org": info.get("org"), "asn": info.get("asn"), "local": local,

@@ -83,6 +83,10 @@ Item {
   readonly property string blockHelper: "/usr/local/lib/omarchy-netwatch/netwatch-block"
   property bool blockHelperInstalled: false
   property bool blockHelperChecked: false
+  readonly property string appHelper: "/usr/local/lib/omarchy-netwatch/netwatch-apps"
+  property bool appHelperInstalled: false
+  property var appRules: []               // [{id, exe, kind: all|domain|ips, dest, ips, added}]
+  property var appStatus: ({ rules: {} })  // rule id -> {attempts, last}
   property var blocklist: ({})            // domain -> {hosts, added, note}  (/etc/omarchy-netwatch)
   property var accepted: []               // [{app, dest, title, t}]
   property var advice: ({})               // key -> advice result, or {busy: true}
@@ -109,6 +113,7 @@ Item {
     unseen = 0
     // The helpers are installed from a terminal while the shell runs: look again.
     helperCheck.running = true
+    appHelperCheck.running = true
   }
 
   property var weatherHome: null
@@ -359,7 +364,39 @@ Item {
     return { hits: d ? d.attempts : 0, last: d ? d.last : 0 }
   }
 
+  // ---- Blocking for one program (netwatch-apps) ----
+  function programOf(exe) { return String(exe).split("/").pop() }
+
+  function appRule(exe, kind, dest) {
+    for (var i = 0; i < appRules.length; i++) {
+      var r = appRules[i]
+      if (r.exe === exe && r.kind === kind && r.dest === dest) return r
+    }
+    return null
+  }
+
+  function appHits(id) {
+    var s = (appStatus.rules || {})[id]
+    return { hits: s ? s.attempts : 0, last: s ? s.last : 0 }
+  }
+
+  // kind: "all" (dest and ips unused), "domain", or "ips" (dest is only the label).
+  function blockApp(exe, kind, dest, ips) {
+    if (!appHelperInstalled || !exe) return
+    var args = ["block", exe, kind]
+    if (kind !== "all") args = args.concat([dest], (ips || []).slice(0, 200))
+    queueApp(args)
+  }
+
+  function unblockApp(id) { if (appHelperInstalled) queueApp(["unblock", id]) }
+
+  function queueApp(args) {
+    blockQueue = blockQueue.concat([{ app: args }]).slice(0, 20)
+    nextBlock()
+  }
+
   function refreshBlocked() {
+    appStatusFile.reload()
     if (blockedStatsProc.running) return
     blockedStatsProc.command = [root.binDir + "/netwatch-query", "--blocked", "--since", String(30 * 86400), "--limit", "1"]
     blockedStatsProc.running = true
@@ -425,9 +462,11 @@ Item {
     if (blockBusy || blockQueue.length === 0) return
     var job = blockQueue[0]
     blockQueue = blockQueue.slice(1)
-    var cmd = ["pkexec", blockHelper]
-    if (!job.unblock) dnsFile.refresh()
-    if (job.unblock) {
+    var cmd = ["pkexec", job.app ? appHelper : blockHelper]
+    if (!job.unblock && !job.app) dnsFile.refresh()
+    if (job.app) {
+      cmd = cmd.concat(job.app)
+    } else if (job.unblock) {
       cmd = cmd.concat(["unblock", job.unblock])
     } else {
       cmd.push("block")
@@ -761,6 +800,8 @@ Item {
         root.blockQueue = []
       }
       blocklistFile.reload()
+      appRulesFile.reload()
+      appStatusFile.reload()
       root.nextBlock()
     }
   }
@@ -802,6 +843,12 @@ Item {
     onRunningChanged: if (!running) root.blockHelperChecked = true
   }
 
+  Process {
+    id: appHelperCheck
+    command: ["test", "-x", root.appHelper]
+    onExited: function(code) { root.appHelperInstalled = code === 0 }
+  }
+
   Component {
     id: adviceComponent
     Process {
@@ -839,6 +886,31 @@ Item {
     onFileChanged: reload()
     onLoaded: { try { root.blocklist = JSON.parse(text()).domains || {} } catch (e) { root.blocklist = {} } }
     onLoadFailed: root.blocklist = ({})
+  }
+
+  FileView {
+    id: appRulesFile
+    path: "/etc/omarchy-netwatch/apps.json"
+    printErrors: false
+    watchChanges: true
+    onFileChanged: reload()
+    onLoaded: {
+      try {
+        var rules = JSON.parse(text()).rules
+        root.appRules = (Array.isArray(rules) ? rules : []).filter(function(r) {
+          return r && typeof r.id === "string" && typeof r.exe === "string" && typeof r.dest === "string"
+        })
+      } catch (e) { root.appRules = [] }
+    }
+    onLoadFailed: root.appRules = []
+  }
+
+  FileView {
+    id: appStatusFile
+    path: "/run/omarchy-netwatch-apps/status.json"
+    printErrors: false
+    onLoaded: { try { root.appStatus = JSON.parse(text()) || {} } catch (e) { root.appStatus = {} } }
+    onLoadFailed: root.appStatus = ({})
   }
 
   FileView {
@@ -1032,8 +1104,10 @@ Item {
     reportFile.reload()
     backendsProc.running = true
     blocklistFile.reload()
+    appRulesFile.reload()
     decisionsFile.reload()
     helperCheck.running = true
+    appHelperCheck.running = true
     startTimer.start()
   }
 

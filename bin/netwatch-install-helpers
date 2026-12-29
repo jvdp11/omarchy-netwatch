@@ -1,10 +1,10 @@
 #!/bin/bash
-# Install (or remove) the two root helpers of jvdp.netwatch.
+# Install (or remove) the root helpers of jvdp.netwatch.
 #
 #   sudo netwatch-install-helpers            install / update
 #   sudo netwatch-install-helpers --uninstall
 #
-# Both are copied root-owned to /usr/local/lib/omarchy-netwatch/ (never run
+# All are copied root-owned to /usr/local/lib/omarchy-netwatch/ (never run
 # root code from a user-writable path).
 #
 # 1) DNS helper (system service omarchy-netwatch-dns)
@@ -21,6 +21,10 @@
 # Blocks domains system-wide in a marked section of /etc/hosts. A polkit action
 # (org.omarchy.netwatch.block) allows it for the active local user after the
 # admin password, asked for every change (auth_admin, never remembered).
+#
+# 3) Per-app helper (netwatch-apps, and system service omarchy-netwatch-apps)
+# Refuses connections of one program with a small eBPF program, compiled here
+# from bpf/netwatch_apps.bpf.c. Needs clang and libbpf; skipped without them.
 
 set -euo pipefail
 umask 022
@@ -29,9 +33,11 @@ export PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
 
 UNIT=omarchy-netwatch-dns.service
 BLOCK_UNIT=omarchy-netwatch-block.service
+APPS_UNIT=omarchy-netwatch-apps.service
 LIB=/usr/local/lib/omarchy-netwatch
 BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POLICY=/usr/share/polkit-1/actions/org.omarchy.netwatch.block.policy
+APPS_POLICY=/usr/share/polkit-1/actions/org.omarchy.netwatch.apps.policy
 
 [[ $EUID -eq 0 ]] || { echo "Run with sudo: sudo $0 ${*:-}" >&2; exit 1; }
 
@@ -44,8 +50,11 @@ if [[ ${1:-} == --uninstall ]]; then
     echo "The block helper is missing and /etc/hosts still has Netwatch markers." >&2
     exit 1
   fi
-  systemctl disable --now "$UNIT" "$BLOCK_UNIT" 2>/dev/null || true
-  rm -f "/etc/systemd/system/$UNIT" "/etc/systemd/system/$BLOCK_UNIT" "$POLICY"
+  for unit in "$UNIT" "$BLOCK_UNIT" "$APPS_UNIT"; do
+    systemctl disable --now "$unit" 2>/dev/null || true
+  done
+  rm -f "/etc/systemd/system/$UNIT" "/etc/systemd/system/$BLOCK_UNIT" "/etc/systemd/system/$APPS_UNIT" \
+    "$POLICY" "$APPS_POLICY"
   command -v nft >/dev/null && nft delete table inet omarchy_netwatch 2>/dev/null || true
   rm -rf "$LIB" /etc/omarchy-netwatch
   systemctl daemon-reload
@@ -171,6 +180,85 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 EOF
 
+# Per-app blocking. Nothing is installed unless the kernel passes the self test.
+apps_ok=0
+if command -v clang >/dev/null && [[ -f /usr/include/bpf/bpf_core_read.h ]]; then
+  build=$(mktemp -d)
+  trap 'rm -rf -- "$build"' EXIT
+  install -m 0755 "$BIN/netwatch-apps" "$build/netwatch-apps"
+  if clang -O2 -g -Wall -target bpf -c "$BIN/../bpf/netwatch_apps.bpf.c" -o "$build/netwatch_apps.bpf.o" &&
+    "$build/netwatch-apps" selftest; then
+    install -o root -g root -m 0644 "$build/netwatch_apps.bpf.o" "$LIB/netwatch_apps.bpf.o"
+    install -o root -g root -m 0755 "$build/netwatch-apps" "$LIB/netwatch-apps"
+    apps_ok=1
+  fi
+else
+  echo "clang or libbpf isn't installed: per-app blocking is skipped." >&2
+fi
+
+if (( apps_ok )); then
+  cat >"$APPS_POLICY" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Omarchy Netwatch</vendor>
+  <action id="org.omarchy.netwatch.apps">
+    <description>Block or unblock the connections of one program</description>
+    <message>Netwatch wants to change which programs may connect</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">$LIB/netwatch-apps</annotate>
+  </action>
+</policyconfig>
+EOF
+  chmod 0644 "$APPS_POLICY"
+
+  # ptrace and dac_read_search: only to see which process owns an open
+  # connection, so that a new rule can close it (net_admin).
+  cat >"/etc/systemd/system/$APPS_UNIT" <<EOF
+[Unit]
+Description=Omarchy Netwatch per-app blocking
+Documentation=https://github.com/jvdp11/omarchy-netwatch
+After=systemd-resolved.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I $LIB/netwatch-apps serve
+ExecReload=/usr/bin/kill -HUP \$MAINPID
+Restart=always
+RestartSec=2
+MemoryMax=256M
+TasksMax=16
+Group=$group
+RuntimeDirectory=omarchy-netwatch-apps
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+EOF
+fi
+
 systemctl daemon-reload
 systemctl enable --now "$UNIT"
 systemctl enable "$BLOCK_UNIT" >/dev/null
@@ -180,6 +268,10 @@ if [[ -f /etc/omarchy-netwatch/blocklist.json ]]; then
     echo "Warning: could not re-apply the existing blocklist (run: sudo $LIB/netwatch-block apply)." >&2
 fi
 systemctl restart "$UNIT"
+if (( apps_ok )); then
+  systemctl enable "$APPS_UNIT" >/dev/null
+  systemctl restart "$APPS_UNIT"
+fi
 sleep 1
 systemctl --no-pager --lines=3 status "$UNIT" || true
 echo
@@ -187,4 +279,9 @@ echo "Installed:"
 echo "  - DNS helper: names appear as your apps make new DNS lookups"
 echo "  - block helper: block/unblock domains from Netwatch (asks for your password),"
 echo "    with blocked connection attempts counted per app (restored at boot)"
+if (( apps_ok )); then
+  echo "  - per-app helper: block a destination, or everything, for one program"
+else
+  echo "  - NOT installed: per-app blocking (see the message above)"
+fi
 echo "Remove with: sudo $0 --uninstall"

@@ -1,0 +1,595 @@
+#!/usr/bin/python3 -I
+"""Per-app blocking for jvdp.netwatch (runs as root).
+
+    netwatch-apps block EXE all
+    netwatch-apps block EXE domain DOMAIN [IP ...]
+    netwatch-apps block EXE ips LABEL IP [IP ...]
+    netwatch-apps unblock ID
+    netwatch-apps clear | list
+    netwatch-apps serve       # the system service omarchy-netwatch-apps
+    netwatch-apps selftest    # does this kernel accept and enforce the program?
+
+block/unblock run through pkexec, write /etc/omarchy-netwatch/apps.json and tell
+the service, which keeps a small eBPF program (bpf/netwatch_apps.bpf.c) on the
+root cgroup. The kernel then refuses (EPERM) new connections and UDP sends from
+that executable to those addresses; other programs are not affected. For a
+domain, the service follows systemd-resolved's lookups and adds every address
+the domain or a name under it resolves to; an address not seen for 24 hours is
+dropped. Open connections that a rule covers are closed. Loopback is never
+blocked. Rules only hold while the service runs.
+
+Installed root-owned by netwatch-install-helpers; never run it from a
+user-writable path as root.
+"""
+
+import ctypes
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+STATE_DIR = "/etc/omarchy-netwatch"
+STATE = STATE_DIR + "/apps.json"
+LOCK = STATE_DIR + "/.apps.lock"
+STATUS = "/run/omarchy-netwatch-apps/status.json"
+DNS_FILE = "/run/omarchy-netwatch/dns.json"
+OBJECT = HERE + "/netwatch_apps.bpf.o"
+UNIT = "omarchy-netwatch-apps.service"
+CGROUP = "/sys/fs/cgroup"
+TOOLS = "/usr/bin/"
+ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
+PARTS, PART_LEN = 3, 64       # as in the BPF program
+MAX_RULES = 500
+MAX_IPS = 1000                # per rule
+MAX_BYTES = 8 * 1024 * 1024
+TTL = 24 * 3600
+NAME_RE = re.compile(r"(?=.{1,253}\Z)(?!-)([a-z0-9_-]{1,63}\.)+[a-z][a-z0-9-]{1,62}")
+KINDS = ("all", "domain", "ips")
+
+
+class Refused(Exception):
+    """A request that can't be carried out; the text is shown in the panel."""
+
+
+# ------------------------------------------------------------- rules
+
+def clean_ip(value):
+    """A remote address in plain form, or None (invalid, loopback, unspecified)."""
+    try:
+        a = ipaddress.ip_address(str(value).strip().strip("[]").split("%")[0])
+    except ValueError:
+        return None
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return None if a.is_loopback or a.is_unspecified else str(a)
+
+
+def clean_domain(value):
+    name = str(value).strip(" \t").lower().rstrip(".")
+    return name if NAME_RE.fullmatch(name) else None
+
+
+def under(name, domain):
+    return name == domain or name.endswith("." + domain)
+
+
+def unescape(field):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def match_of(exe, mountinfo="/proc/self/mountinfo"):
+    """The last parts of exe's path on its own filesystem, file name first.
+
+    The kernel program walks up from the running file, and that walk goes on
+    above a mount point (a btrfs subvolume is a folder there), so the path is
+    taken from the filesystem's root and not from "/"."""
+    root, mount = "/", ""
+    with open(mountinfo, encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) < 5:
+                continue
+            point = unescape(fields[4])
+            inside = exe == point or exe.startswith(point.rstrip("/") + "/")
+            if inside and len(point) >= len(mount):   # a later mount covers an earlier one
+                root, mount = unescape(fields[3]), point
+    full = root.rstrip("/") + "/" + exe[len(mount.rstrip("/")):].lstrip("/")
+    return [p for p in full.split("/") if p][::-1][:PARTS]
+
+
+def clean_exe(path):
+    if not path.startswith("/") or len(path) > 1024 or not path.isprintable():
+        raise Refused("not a program path")
+    exe = os.path.realpath(path)
+    try:
+        st = os.stat(exe)
+    except OSError:
+        raise Refused(f"{exe} doesn't exist (any more)") from None
+    if not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111:
+        raise Refused(f"{exe} isn't a program")
+    if exe.startswith("/usr/lib/systemd/"):
+        raise Refused("system services can't be blocked; it would break the network")
+    return exe
+
+
+def rule_id(exe, kind, dest):
+    return hashlib.sha256("\0".join((exe, kind, dest)).encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def valid_rule(r):
+    return (isinstance(r, dict) and r.get("kind") in KINDS
+            and isinstance(r.get("exe"), str) and r["exe"].startswith("/")
+            and isinstance(r.get("dest"), str)
+            and (r["kind"] != "domain" or clean_domain(r["dest"]) == r["dest"])
+            and r.get("id") == rule_id(r["exe"], r["kind"], r["dest"])
+            and isinstance(r.get("match"), list) and 0 < len(r["match"]) <= PARTS
+            and all(isinstance(p, str) and p for p in r["match"])
+            and isinstance(r.get("ips"), list) and all(isinstance(i, str) and clean_ip(i) == i for i in r["ips"])
+            and type(r.get("added")) in (int, float))
+
+
+def load():
+    """The saved rules. A damaged file is an error, not an empty list: a change
+    would otherwise overwrite every rule."""
+    try:
+        with open(STATE, "rb") as f:
+            raw = f.read(MAX_BYTES + 1)
+    except FileNotFoundError:
+        return []
+    try:
+        rules = json.loads(raw)["rules"]
+        if len(raw) > MAX_BYTES or not isinstance(rules, list) or not all(map(valid_rule, rules)):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise Refused(f"{STATE} is damaged") from None
+    return rules[:MAX_RULES]
+
+
+def write_atomic(path, text, mode):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".netwatch.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def save(rules):
+    write_atomic(STATE, json.dumps({"rules": rules}, indent=1), 0o644)
+
+
+def stamp(rules):
+    """Identifies a rule set, so a change can wait until the service enforces it."""
+    return hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()
+
+
+def read_status():
+    try:
+        with open(STATUS, "rb") as f:
+            found = json.loads(f.read(MAX_BYTES))
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def tell_service(rules):
+    r = subprocess.run([TOOLS + "systemctl", "reload-or-restart", UNIT], env=ENV,
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        raise RuntimeError("the per-app service didn't start: " + r.stderr.strip()[:200])
+    want, until = stamp(rules), time.monotonic() + 8
+    while time.monotonic() < until:
+        if read_status().get("stamp") == want:
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"the per-app service didn't take the change (see: journalctl -u {UNIT})")
+
+
+def edited(rules, cmd, args):
+    """The rules after one command, and what to report."""
+    if cmd == "clear":
+        return [], {}
+    if cmd == "unblock":
+        left = [r for r in rules if args and r["id"] != args[0]]
+        if not args or len(left) == len(rules):
+            raise Refused("that rule doesn't exist")
+        return left, {"unblocked": args[0]}
+    if len(args) < 2 or args[1] not in KINDS:
+        raise Refused("block needs a program and what to block")
+    exe, kind, rest = clean_exe(args[0]), args[1], args[2:]
+    dest = ""
+    if kind == "domain":
+        dest = clean_domain(rest[0]) if rest else None
+        if not dest:
+            raise Refused("not a valid domain name")
+    elif kind == "ips":
+        dest = "".join(c for c in rest[0] if c.isprintable())[:100] if rest else ""
+    ips = sorted({ip for ip in map(clean_ip, rest[1:]) if ip})[:MAX_IPS] if kind != "all" else []
+    if kind == "ips" and not (dest and ips):
+        raise Refused("no address to block")
+    new = {"id": rule_id(exe, kind, dest), "exe": exe, "match": match_of(exe), "kind": kind,
+           "dest": dest, "ips": ips, "added": round(time.time())}
+    old = next((r for r in rules if r["id"] == new["id"]), None)
+    if old:
+        new["ips"] = sorted({*old["ips"], *ips})[:MAX_IPS]
+    left = [r for r in rules if r is not old]
+    if len(left) >= MAX_RULES:
+        raise Refused(f"more than {MAX_RULES} rules; unblock something first")
+    return left + [new], {"id": new["id"]}
+
+
+def change(cmd, args):
+    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+    lock = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        before = [] if cmd == "clear" else load()
+        after, reply = edited(before, cmd, args)
+        save(after)
+        try:
+            tell_service(after)
+        except Exception:
+            if cmd == "block":       # don't list a block that isn't enforced
+                save(before)
+                subprocess.run([TOOLS + "systemctl", "reload-or-restart", UNIT], env=ENV,
+                               capture_output=True, timeout=30)
+            raise
+        return reply
+    finally:
+        os.close(lock)
+
+
+# ------------------------------------------------------------- kernel
+
+def map_key(match, ip):
+    """struct rule_key: the path parts, then the address (None: every address)."""
+    raw = b""
+    for i in range(PARTS):
+        part = os.fsencode(match[i]) if i < len(match) else b""
+        raw += part[:PART_LEN - 1].ljust(PART_LEN, b"\0")
+    if ip is None:
+        return raw + bytes(16)
+    a = ipaddress.ip_address(ip)
+    return raw + (a.packed if a.version == 6 else b"\0" * 10 + b"\xff\xff" + a.packed)
+
+
+class Kernel:
+    """The loaded BPF program. Closing the process removes it."""
+
+    def __init__(self, cgroup):
+        lib = self.lib = ctypes.CDLL("libbpf.so.1", use_errno=True)
+        for name, res, args in (
+                ("bpf_object__open_file", ctypes.c_void_p, [ctypes.c_char_p, ctypes.c_void_p]),
+                ("bpf_object__load", ctypes.c_int, [ctypes.c_void_p]),
+                ("bpf_object__find_program_by_name", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p]),
+                ("bpf_object__find_map_fd_by_name", ctypes.c_int, [ctypes.c_void_p, ctypes.c_char_p]),
+                ("bpf_program__attach_cgroup", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_int]),
+                ("bpf_map_update_elem", ctypes.c_int, [ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64]),
+                ("bpf_map_delete_elem", ctypes.c_int, [ctypes.c_int, ctypes.c_char_p]),
+                ("bpf_map_lookup_elem", ctypes.c_int, [ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p])):
+            fn = getattr(lib, name)
+            fn.restype, fn.argtypes = res, args
+        obj = lib.bpf_object__open_file(os.fsencode(OBJECT), None)
+        self._need(obj, "open")
+        self._need(lib.bpf_object__load(obj) == 0, "load")
+        self.rules = lib.bpf_object__find_map_fd_by_name(obj, b"rules")
+        self.hits = lib.bpf_object__find_map_fd_by_name(obj, b"hits")
+        self._need(self.rules >= 0 and self.hits >= 0, "find the maps of")
+        fd = os.open(cgroup, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for name in (b"nw_connect4", b"nw_connect6", b"nw_sendmsg4", b"nw_sendmsg6"):
+                prog = lib.bpf_object__find_program_by_name(obj, name)
+                self._need(prog, "find a part of")
+                self._need(lib.bpf_program__attach_cgroup(prog, fd), "attach")
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _need(ok, what):
+        if not ok:
+            raise RuntimeError(f"could not {what} the BPF program: {os.strerror(ctypes.get_errno())}")
+
+    def put(self, key, slot):
+        self._need(self.lib.bpf_map_update_elem(self.rules, key, slot.to_bytes(4, sys.byteorder), 0) == 0, "add a rule to")
+
+    def drop(self, key):
+        self.lib.bpf_map_delete_elem(self.rules, key)
+
+    def count(self, slot):
+        value = ctypes.create_string_buffer(8)
+        self.lib.bpf_map_lookup_elem(self.hits, slot.to_bytes(4, sys.byteorder), value)
+        return int.from_bytes(value.raw, sys.byteorder)
+
+    def reset(self, slot):
+        self.lib.bpf_map_update_elem(self.hits, slot.to_bytes(4, sys.byteorder), bytes(8), 0)
+
+
+# ------------------------------------------------------------- service
+
+def split_host(text):
+    return text.rpartition(":")[0]
+
+
+def close_open(covered):
+    """Close open connections for which covered(exe parts, ip) is true."""
+    try:
+        out = subprocess.run([TOOLS + "ss", "-tunpH", "state", "connected"], env=ENV,
+                             capture_output=True, text=True, errors="replace", timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return
+    for line in out.splitlines():
+        fields = line.split()
+        ip = clean_ip(split_host(fields[4])) if len(fields) > 5 else None
+        if not ip:
+            continue
+        for pid in set(re.findall(r",pid=(\d+),fd=", line)):
+            try:
+                exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            except OSError:
+                continue
+            if covered([p for p in exe.split("/") if p][::-1][:PARTS], ip):
+                try:
+                    subprocess.run([TOOLS + "ss", "-K", "-H", "-t" if fields[0] == "tcp" else "-u",
+                                    "src", fields[3], "dst", fields[4]], env=ENV,
+                                   capture_output=True, timeout=10)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                break
+
+
+class Enforcer:
+    def __init__(self, kernel, status=None):
+        self.kernel = kernel
+        self.rules = []
+        self.learned = {}       # rule id -> {ip: last seen}
+        self.slots = {}         # rule id -> slot in the kernel's counters
+        self.keys = {}          # what is in the kernel now: key -> slot
+        self.stats = {}         # rule id -> {"attempts", "last"}
+        old = (status or {}).get("rules")
+        for rid, s in (old.items() if isinstance(old, dict) else ()):
+            if isinstance(s, dict) and type(s.get("attempts")) is int and type(s.get("last")) in (int, float):
+                self.stats[rid] = {"attempts": s["attempts"], "last": s["last"]}
+
+    def set_rules(self, rules, names, now):
+        """Take a new rule list. names: ip -> {"name", "ts"} from the DNS helper."""
+        self.rules = rules
+        ids = {r["id"] for r in rules}
+        for rid in [r for r in self.slots if r not in ids]:
+            del self.slots[rid]
+        self.learned = {rid: ips for rid, ips in self.learned.items() if rid in ids}
+        self.stats = {rid: s for rid, s in self.stats.items() if rid in ids}
+        free = iter(sorted(set(range(MAX_RULES)) - set(self.slots.values())))
+        for r in rules:
+            if r["id"] not in self.slots:
+                self.slots[r["id"]] = next(free)
+                self.kernel.reset(self.slots[r["id"]])
+            self.stats.setdefault(r["id"], {"attempts": 0, "last": 0})
+            if r["kind"] == "domain":
+                seen = self.learned.setdefault(r["id"], {})
+                for ip in r["ips"]:
+                    seen.setdefault(ip, r["added"])
+        for ip, e in names.items():
+            self.learn(ip, e["name"], e["ts"])
+        self.sync(now)
+
+    def learn(self, ip, name, ts):
+        """True when this gives a rule an address it didn't have."""
+        ip, new = clean_ip(ip), False
+        for r in self.rules if ip else ():
+            if r["kind"] == "domain" and under(name, r["dest"]):
+                seen = self.learned[r["id"]]
+                new = new or ip not in seen
+                seen[ip] = max(ts, seen.get(ip, 0))
+        return new
+
+    def sync(self, now):
+        """Make the kernel's table equal to the rules."""
+        want = {}
+        for r in self.rules:
+            if r["kind"] == "all":
+                ips = [None]
+            elif r["kind"] == "ips":
+                ips = r["ips"]
+            else:
+                seen = {ip: ts for ip, ts in self.learned[r["id"]].items() if ts > now - TTL}
+                ips = self.learned[r["id"]] = dict(sorted(seen.items(), key=lambda e: -e[1])[:MAX_IPS])
+            for ip in ips:
+                want.setdefault(map_key(r["match"], ip), self.slots[r["id"]])
+        for key in self.keys.keys() - want.keys():
+            self.kernel.drop(key)
+        for key, slot in want.items():
+            if self.keys.get(key) != slot:
+                self.kernel.put(key, slot)
+        self.keys = want
+
+    def covered(self, match, ip):
+        return map_key(match, None) in self.keys or map_key(match, ip) in self.keys
+
+    def count(self, now):
+        """Move the kernel's counters into stats; True when something changed."""
+        changed = False
+        for rid, slot in self.slots.items():
+            n = self.kernel.count(slot)
+            if n:
+                self.kernel.reset(slot)
+                self.stats[rid]["attempts"] += n
+                self.stats[rid]["last"] = round(now)
+                changed = True
+        return changed
+
+
+def dns_helper():
+    """The record parser of the DNS helper, installed next to this file."""
+    loader = SourceFileLoader("netwatch_dns_helper", HERE + "/netwatch-dns-helper")
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def known_names():
+    try:
+        with open(DNS_FILE, "rb") as f:
+            ips = json.loads(f.read(32 * 1024 * 1024))["ips"]
+        return {ip: e for ip, e in ips.items() if isinstance(e, dict)
+                and isinstance(e.get("name"), str) and type(e.get("ts")) in (int, float)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return {}
+
+
+def serve():
+    wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    signal.set_wakeup_fd(wake_w)
+    signal.signal(signal.SIGHUP, lambda *_: None)      # only wakes the loop
+    sys.dont_write_bytecode = True
+    dns = dns_helper()
+    enforcer = Enforcer(Kernel(CGROUP), read_status())
+    sel = selectors.DefaultSelector()
+    sel.register(wake_r, selectors.EVENT_READ, "wake")
+    monitor, buf, retry = None, b"", 0.0
+    reload, sweeps, tick, tidy = True, [], 0.0, 0.0
+    current = ""
+
+    while True:
+        now, mono = time.time(), time.monotonic()
+        write = False
+        if reload:
+            reload = False
+            try:
+                rules = load()
+                enforcer.set_rules(rules, known_names(), now)
+                current, write = stamp(rules), True
+                sweeps = [0.0, mono + 1]
+            except (Refused, OSError) as e:     # keep enforcing what we have
+                print(f"netwatch-apps: rules not loaded: {e}", file=sys.stderr, flush=True)
+        if monitor is None and mono >= retry:
+            monitor = subprocess.Popen([TOOLS + "resolvectl", "monitor", "--json=short"], env=ENV,
+                                       stdout=subprocess.PIPE, bufsize=0)
+            sel.register(monitor.stdout, selectors.EVENT_READ, "dns")
+            buf = b""
+        if mono >= tidy:
+            tidy = mono + 60
+            enforcer.sync(now)
+        if mono >= tick:
+            tick = mono + 2
+            write = enforcer.count(now) or write
+        if write:
+            write_atomic(STATUS, json.dumps({"stamp": current, "rules": enforcer.stats}), 0o640)
+        if sweeps and mono >= sweeps[0]:
+            sweeps.pop(0)
+            if enforcer.keys:
+                close_open(enforcer.covered)
+
+        until = min([tick, *sweeps[:1]])
+        for key, _ in sel.select(max(0.0, until - time.monotonic())):
+            if key.data == "wake":
+                os.read(wake_r, 512)
+                reload = True
+                continue
+            chunk = os.read(key.fd, 65536)
+            if not chunk:                       # resolved restarted: follow it again
+                sel.unregister(monitor.stdout)
+                monitor.stdout.close()
+                monitor.wait()
+                monitor, retry = None, time.monotonic() + 2
+                continue
+            *lines, buf = (buf + chunk).split(b"\n")
+            if len(buf) > 1024 * 1024:
+                buf = b""
+            new = False
+            for line in lines:
+                found = {}
+                dns.process_line(line.decode("utf-8", "replace"), found, time.time())
+                for ip, e in found.items():
+                    new = enforcer.learn(ip, e["name"], e["ts"]) or new
+            if new:
+                enforcer.sync(time.time())
+                # The program may have connected before its address was known here.
+                sweeps = [0.0, time.monotonic() + 1]
+
+
+# ------------------------------------------------------------- self test
+
+PROBE = """
+import socket, sys
+sys.stdin.readline()
+for family, ip in ((socket.AF_INET, sys.argv[1]), (socket.AF_INET, sys.argv[2]), (socket.AF_INET6, sys.argv[3])):
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        s = socket.socket(family, kind)
+        s.setblocking(False)
+        try:
+            s.connect((ip, 9)) if kind == socket.SOCK_STREAM else s.sendto(b"", (ip, 9))
+            print("passed")
+        except OSError as e:
+            print("refused" if e.errno == 1 else "passed")
+"""
+
+
+def selftest():
+    """Block one documentation address for a throwaway process in its own cgroup."""
+    group = f"{CGROUP}/omarchy-netwatch-selftest-{os.getpid()}"
+    os.mkdir(group)
+    child = None
+    try:
+        kernel = Kernel(group)
+        match = match_of(os.path.realpath("/usr/bin/python3"))
+        for ip in ("192.0.2.1", "2001:db8::1"):
+            kernel.put(map_key(match, ip), 0)
+        child = subprocess.Popen(["/usr/bin/python3", "-I", "-c", PROBE, "192.0.2.1", "127.0.0.1", "2001:db8::1"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=ENV)
+        with open(group + "/cgroup.procs", "w") as f:
+            f.write(str(child.pid))
+        got = child.communicate("\n", timeout=15)[0].split()
+        if got != ["refused"] * 2 + ["passed"] * 2 + ["refused"] * 2 or kernel.count(0) != 4:
+            raise RuntimeError(f"the kernel didn't enforce a test rule ({' '.join(got)}, {kernel.count(0)} counted)")
+    finally:
+        if child and child.poll() is None:
+            child.kill()
+            child.wait()
+        os.rmdir(group)
+
+
+def main():
+    cmd, args = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
+    if cmd == "list":
+        return {"rules": load()}
+    if os.geteuid() != 0:
+        raise Refused("must run as root (via pkexec)")
+    if cmd in ("block", "unblock", "clear"):
+        return change(cmd, args)
+    if cmd == "selftest":
+        selftest()
+        return {}
+    if cmd == "serve":
+        return serve()
+    raise Refused("usage: netwatch-apps block EXE all | block EXE domain DOMAIN [IP ...]"
+                  " | block EXE ips LABEL IP ... | unblock ID | clear | list")
+
+
+def run():
+    try:
+        print(json.dumps({"ok": True, **main()}))
+        return 0
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)[:300] or type(e).__name__}))
+        return 2 if isinstance(e, Refused) else 3
+
+
+if __name__ == "__main__":
+    sys.exit(run())

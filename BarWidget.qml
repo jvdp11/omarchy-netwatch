@@ -399,7 +399,7 @@ Panel {
         g = groups[gid] = {
           gid: gid, app: c.app || "", kind: kind, dest: dest, domain: c.domain || "", domainSource: c.domainSource || "",
           org: c.org || "", asn: c.asn ? String(c.asn) : "", city: c.city || "", cc: c.cc || "", country: c.country || "",
-          n: 0, rx: 0, tx: 0, rxRate: 0, txRate: 0, age: 0, counted: false, udp: false, lanOnly: true, ips: [], ports: [], pids: []
+          n: 0, rx: 0, tx: 0, rxRate: 0, txRate: 0, age: 0, counted: false, udp: false, lanOnly: true, ips: [], ports: [], pids: [], exes: []
         }
         order.push(g)
       }
@@ -413,10 +413,15 @@ Panel {
       addOnce(g.ips, c.ip || "")
       addOnce(g.ports, (c.proto || "") + "/" + (c.port || ""))
       addOnce(g.pids, c.pid ? String(c.pid) : "")
+      addOnce(g.exes, c.exe || "")
     }
     for (var j = 0; j < order.length; j++) {
       var r = order[j]
       r.place = [r.city, r.cc].filter(function(v) { return !!v }).join(", ")
+      // One program only: a row can stand for several (two versions of a tool).
+      r.exe = r.exes.length === 1 ? r.exes[0] : ""
+      delete r.exes
+      r.allIps = r.ips.slice(0, 200).join(" ")
       r.ips = r.ips.slice(0, 6).join(", ") + (r.ips.length > 6 ? " +" + (r.ips.length - 6) : "")
       r.ports = r.ports.slice(0, 4).join(", ") + (r.ports.length > 4 ? " +" + (r.ports.length - 4) : "")
       r.pids = r.pids.slice(0, 6).join(", ")
@@ -1267,6 +1272,45 @@ Panel {
                     onClicked: root.copy([row.model.domain, row.model.ips].filter(function(v) { return v !== "" }).join(" "))
                   }
                 }
+
+                // The same, for this program only.
+                Row {
+                  id: appBlock
+                  visible: row.open && row.model.exe !== "" && !!root.svc && root.svc.appHelperInstalled
+                  spacing: Style.space(6)
+                  bottomPadding: Style.space(2)
+                  readonly property string program: root.svc ? UiText.sharedText(root.svc.programOf(row.model.exe)) : ""
+                  // A looked-up name is followed as its addresses change; without one, block these addresses.
+                  readonly property string kind: row.site !== "" && row.model.domainSource === "dns" ? "domain" : "ips"
+                  readonly property string dest: kind === "domain" ? row.site : row.model.dest
+                  readonly property bool blocked: !!root.svc && root.svc.appRules.length > 0
+                    && root.svc.appRule(row.model.exe, kind, dest) !== null
+                  readonly property bool allBlocked: !!root.svc && root.svc.appRules.length > 0
+                    && root.svc.appRule(row.model.exe, "all", "") !== null
+
+                  SmallButton {
+                    text: appBlock.blocked ? "Blocked for " + appBlock.program
+                      : "Block " + UiText.sharedText(appBlock.dest) + " for " + appBlock.program
+                    iconText: "󰒃"
+                    active: appBlock.blocked
+                    tooltipText: appBlock.blocked ? "Manage in Security"
+                      : "Only for " + row.model.exe + " (asks for your password)"
+                    onClicked: appBlock.blocked ? root.showTab("blocked")
+                      : root.svc.blockApp(row.model.exe, appBlock.kind, appBlock.dest, row.model.allIps.split(" "))
+                  }
+                  SmallButton {
+                    text: appBlock.allBlocked ? appBlock.program + " is offline" : "Block all of " + appBlock.program
+                    iconText: "󰅛"
+                    active: appBlock.allBlocked
+                    tooltipText: appBlock.allBlocked ? "Manage in Security"
+                      : "No network at all for " + row.model.exe + ", and everything that runs in it (asks for your password)"
+                    onClicked: appBlock.allBlocked ? root.showTab("blocked") : root.svc.blockApp(row.model.exe, "all", "", [])
+                  }
+                }
+                Hint {
+                  visible: row.open && !!root.svc && root.svc.blockError !== ""
+                  text: visible ? "Block failed: " + root.svc.blockError : ""
+                }
               }
             }
 
@@ -1606,7 +1650,7 @@ Panel {
           visible: root.tab === "security"
           options: [
             { value: "findings", label: "Review" + (root.openCount > 0 ? " (" + root.openCount + ")" : "") },
-            { value: "blocked", label: "Blocked (" + (root.svc ? Object.keys(root.svc.blocklist).length : 0) + ")" },
+            { value: "blocked", label: "Blocked (" + (root.svc ? Object.keys(root.svc.blocklist).length + root.svc.appRules.length : 0) + ")" },
             { value: "accepted", label: "Accepted (" + (root.svc ? root.svc.accepted.length : 0) + ")" },
             { value: "cves", label: "CVEs" }
           ]
@@ -2044,7 +2088,7 @@ Panel {
                 }
 
                 Caption {
-                  visible: root.svc && Object.keys(root.svc.blocklist).length === 0
+                  visible: root.svc && Object.keys(root.svc.blocklist).length === 0 && root.svc.appRules.length === 0
                   text: "NOTHING BLOCKED YET"
                 }
 
@@ -2173,7 +2217,60 @@ Panel {
                   }
                 }
 
+                Caption {
+                  visible: !!root.svc && root.svc.appRules.length > 0
+                  topPadding: Style.space(4)
+                  text: "FOR ONE PROGRAM"
+                }
+                Repeater {
+                  model: root.svc ? root.svc.appRules : []
+                  Rectangle {
+                    id: appRow
+                    required property var modelData
+                    readonly property var hits: root.svc.appHits(modelData.id)
+                    width: parent.width
+                    height: Math.max(appRuleCol.implicitHeight, appUnblock.implicitHeight) + Style.space(12)
+                    radius: root.rad
+                    border.width: 1
+                    border.color: root.lineColor
+                    color: "transparent"
+                    Column {
+                      id: appRuleCol
+                      anchors.left: parent.left
+                      anchors.right: appUnblock.left
+                      anchors.verticalCenter: parent.verticalCenter
+                      anchors.margins: Style.space(8)
+                      Text {
+                        textFormat: Text.PlainText
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: "󰒃 " + root.svc.programOf(appRow.modelData.exe) + "  →  "
+                          + (appRow.modelData.kind === "all" ? "everything" : appRow.modelData.dest)
+                        color: root.fg
+                        font.family: root.uiFont
+                        font.pixelSize: Style.font.body
+                        font.bold: true
+                      }
+                      Hint {
+                        text: appRow.modelData.exe + " · since " + root.clock(appRow.modelData.added || 0)
+                          + " · " + appRow.hits.hits + (appRow.hits.hits === 1 ? " attempt" : " attempts")
+                          + (appRow.hits.last ? ", last " + root.clock(appRow.hits.last) : "")
+                      }
+                    }
+                    SmallButton {
+                      id: appUnblock
+                      anchors.right: parent.right
+                      anchors.rightMargin: Style.space(8)
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: "Unblock"
+                      iconText: "󰦝"
+                      onClicked: root.svc.unblockApp(appRow.modelData.id)
+                    }
+                  }
+                }
+
                 Hint {
+                  visible: !!root.svc && Object.keys(root.svc.blocklist).length > 0
                   text: "Blocked for every program through /etc/hosts. A browser with secure DNS gets around it, and a new subdomain needs blocking again."
                 }
               }
