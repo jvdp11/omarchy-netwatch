@@ -120,6 +120,27 @@ class AppsTests(unittest.TestCase):
         enforcer.set_rules([], {}, NOW)
         self.assertEqual(kernel.table, {})
 
+    def test_open_connections_of_the_program_are_closed(self):
+        me, calls = os.getpid(), []
+        listing = (f'udp ESTAB 0 0 10.0.0.1%wlan0:5000 192.0.2.1:443 users:(("x",pid={me},fd=3))\n'
+                   f'tcp ESTAB 0 0 [2001:db8::5]:5001 [2001:db8::1]:443 users:(("x",pid=1,fd=3),("y",pid={me},fd=4))\n'
+                   f'tcp ESTAB 0 0 127.0.0.1:5002 127.0.0.1:443 users:(("x",pid={me},fd=5))\n'
+                   f'tcp ESTAB 0 0 10.0.0.1:5003 192.0.2.9:443 users:(("x",pid={me},fd=6))\n'
+                   'tcp TIME-WAIT 0 0 10.0.0.1:5004 192.0.2.1:443\n')
+
+        def fake(cmd, **_kw):
+            calls.append(cmd[1:])
+            return type("Result", (), {"stdout": listing})
+        run = self.g["subprocess"].run
+        self.g["subprocess"].run = fake
+        try:
+            self.ns["close_open"](lambda _match, ip: ip in ("192.0.2.1", "2001:db8::1"))
+        finally:
+            self.g["subprocess"].run = run
+        self.assertEqual(calls[1:], [
+            ["-K", "-H", "-u", "sport", "=", ":5000", "and", "dst", "192.0.2.1:443"],
+            ["-K", "-H", "-t", "sport", "=", ":5001", "and", "dst", "[2001:db8::1]:443"]])
+
     def test_counts_survive_reload_and_restart(self):
         kernel = FakeKernel()
         enforcer = self.ns["Enforcer"](kernel)

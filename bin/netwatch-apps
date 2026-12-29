@@ -336,7 +336,8 @@ def close_open(covered):
         return
     for line in out.splitlines():
         fields = line.split()
-        ip = clean_ip(split_host(fields[4])) if len(fields) > 5 else None
+        # proto, state, two queues, local, peer, users
+        ip = clean_ip(split_host(fields[5])) if len(fields) > 6 else None
         if not ip:
             continue
         for pid in set(re.findall(r",pid=(\d+),fd=", line)):
@@ -347,7 +348,7 @@ def close_open(covered):
             if covered([p for p in exe.split("/") if p][::-1][:PARTS], ip):
                 try:
                     subprocess.run([TOOLS + "ss", "-K", "-H", "-t" if fields[0] == "tcp" else "-u",
-                                    "src", fields[3], "dst", fields[4]], env=ENV,
+                                    "sport", "=", ":" + fields[4].rpartition(":")[2], "and", "dst", fields[5]], env=ENV,
                                    capture_output=True, timeout=10)
                 except (OSError, subprocess.SubprocessError):
                     pass
