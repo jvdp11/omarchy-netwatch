@@ -67,7 +67,8 @@ Built for the Omarchy 4.6 shell. The interface is in English.
 | **Search & filter** | Search by app, domain, vendor, country, IP, or port in Overview, Connections, Log, and Map. Clicking an app filters traffic; opening Log from a notification applies its filter to Log only. |
 
 Friendly app names come for free: Teams profiles (`Teams · Work`), web apps
-(`whatsapp.com`), Electron and Node tools by their real name.
+with a browser profile of their own (`whatsapp.com`), Electron and Node tools by their real name.
+Other web apps share the browser's connections and are listed as the browser.
 
 To act on a finding, see [Blocking](#blocking) and [AI review](#ai-review).
 

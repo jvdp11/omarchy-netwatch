@@ -169,7 +169,9 @@ class FlowStateTests(unittest.TestCase):
 
     def test_application_labels_omit_url_userinfo_and_interpreter_code(self):
         self.assertEqual(self.collect["app_host"](
-            "chrome --app=https://sample:placeholder@web.example.invalid:443/page?q=private"), "example.invalid")
+            "chrome --user-data-dir=/x --app=https://sample:placeholder@web.example.invalid:443/page?q=private"), "example.invalid")
+        # Shares its process with the browser's other windows: not that site's traffic alone.
+        self.assertIsNone(self.collect["app_host"]("chrome --app=https://web.example.invalid/"))
         for exe, cmd in (("python3", ["python3", "-c", "print('private')"]),
                          ("node", ["node", "--eval", "'private'"]),
                          ("node", ["node", "-", "private"])):

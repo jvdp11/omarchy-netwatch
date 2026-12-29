@@ -261,6 +261,13 @@ class Enricher:
 # ------------------------------------------------------------- app names
 
 def app_host(line):
+    """The site of a web app that has a browser process of its own, or None.
+
+    Windows of one browser profile share a process and its connections: --app
+    only says which window opened first, and everything else in that browser
+    would be listed as that site. With its own --user-data-dir it is alone."""
+    if not re.search(r"(?:^|\s)--user-data-dir=\S", line):
+        return None
     match = re.search(r"(?:^|\s)--app=(https?://[^\s]{1,2048})(?=\s|$)", line)
     if not match:
         return None
