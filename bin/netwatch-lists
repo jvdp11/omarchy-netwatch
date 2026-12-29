@@ -1,0 +1,385 @@
+#!/usr/bin/python3 -I
+"""Blocklists for jvdp.netwatch: ads, malware and trackers, for every program.
+
+    netwatch-lists on ID | off ID          switch a list
+    netwatch-lists allow DOMAIN            never block DOMAIN or a name under it
+    netwatch-lists disallow DOMAIN
+    netwatch-lists clear                   everything off (uninstall)
+    netwatch-lists list
+    netwatch-lists fetch                   download the lists that are on (service)
+    netwatch-lists serve                   answer systemd-resolved (service)
+
+The switches run as root through pkexec and only write
+/etc/omarchy-netwatch/lists.json and start or stop the services. fetch and serve
+run as the unprivileged system user omarchy-netwatch.
+
+serve is a systemd-resolved hook (io.systemd.Resolve.Hook, a Varlink socket in
+/run/systemd/resolve.hook that systemd opens for us). resolved asks it before
+each lookup. A name on a list gets NXDOMAIN ("no such name"); for every other
+name the answer is empty and resolved goes on as usual, with whatever DNS
+servers are configured. When this service isn't there, resolved skips it.
+
+Installed root-owned by netwatch-install-helpers.
+"""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import selectors
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+STATE_DIR = "/etc/omarchy-netwatch"
+STATE = STATE_DIR + "/lists.json"
+LOCK = STATE_DIR + "/.lists.lock"
+DATA = "/var/lib/omarchy-netwatch-lists"
+STATUS = "/run/omarchy-netwatch-lists/status.json"
+SERVICE = "omarchy-netwatch-lists.service"
+SOCKET = "omarchy-netwatch-lists.socket"
+FETCH = "omarchy-netwatch-lists-fetch.service"
+TIMER = "omarchy-netwatch-lists-fetch.timer"
+TOOLS = "/usr/bin/"
+ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
+SOURCE = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/"
+# The files hold domains; each stands for itself and every name under it.
+LISTS = {
+    "ads": SOURCE + "pro.mini-onlydomains.txt",
+    "malware": SOURCE + "tif.mini-onlydomains.txt",
+    "tiktok": SOURCE + "native.tiktok-onlydomains.txt",
+}
+MAX_DOWNLOAD = 32 * 1024 * 1024
+MIN_NAMES = 50                # fewer: an error page or a damaged file
+MAX_ALLOW = 2000
+MAX_CLIENTS = 128
+MAX_MESSAGE = 64 * 1024
+MAX_RECENT = 200
+NAME_RE = re.compile(r"(?=.{1,253}\Z)(?!-)([a-z0-9_-]{1,63}\.)+[a-z][a-z0-9-]{1,62}")
+# Never blocked, whatever a list says: the system's updates and the lists' own source.
+PROTECTED = {"archlinux.org", "pkgbuild.com", "omarchy.org", "github.com", "githubusercontent.com",
+             "tailscale.com", "in-addr.arpa", "ip6.arpa"}
+HOOK = "io.systemd.Resolve.Hook."
+
+
+class Refused(Exception):
+    """A request that can't be carried out; the text is shown in the panel."""
+
+
+def clean(value):
+    name = str(value).strip(" \t").lower().rstrip(".")
+    return name if NAME_RE.fullmatch(name) else None
+
+
+def parents(name):
+    """name, then every domain above it: a.b.c -> a.b.c, b.c, c."""
+    while name:
+        yield name
+        name = name.partition(".")[2]
+
+
+def load():
+    try:
+        with open(STATE, "rb") as f:
+            data = json.loads(f.read(1024 * 1024))
+        enabled, allow = data["enabled"], data["allow"]
+        if not isinstance(enabled, list) or not isinstance(allow, list):
+            raise ValueError
+    except FileNotFoundError:
+        return {"enabled": [], "allow": []}
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise Refused(f"{STATE} is damaged") from None
+    return {"enabled": [i for i in LISTS if i in enabled],
+            "allow": sorted({a for a in allow if isinstance(a, str) and clean(a) == a})[:MAX_ALLOW]}
+
+
+def write_atomic(path, text, mode):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".netwatch.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def stamp(config):
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+# ------------------------------------------------------------- switches (root)
+
+def systemctl(*args, timeout=30, check=True):
+    r = subprocess.run([TOOLS + "systemctl", *args], env=ENV, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode:
+        raise RuntimeError(f"systemctl {args[0]} failed: {r.stderr.strip()[:200]}")
+
+
+def apply(config):
+    if config["enabled"]:
+        if not all(os.path.exists(f"{DATA}/{i}.txt") for i in config["enabled"]):
+            try:
+                systemctl("start", FETCH, timeout=150)
+            except RuntimeError:
+                raise RuntimeError("the list couldn't be downloaded") from None
+        systemctl("enable", "--now", SOCKET, TIMER)
+        systemctl("reload-or-restart", SERVICE)
+        until = time.monotonic() + 15
+        while True:
+            try:
+                with open(STATUS, "rb") as f:
+                    if json.loads(f.read(1024 * 1024)).get("stamp") == stamp(config):
+                        break
+            except (OSError, ValueError):
+                pass
+            if time.monotonic() > until:
+                raise RuntimeError(f"the filter didn't take the change (see: journalctl -u {SERVICE})")
+            time.sleep(0.1)
+    else:
+        systemctl("disable", "--now", SOCKET, TIMER)
+        systemctl("stop", SERVICE)
+    # Names looked up earlier would otherwise keep their old answer for a while.
+    subprocess.run([TOOLS + "resolvectl", "flush-caches"], env=ENV, capture_output=True, timeout=10)
+
+
+def edited(config, cmd, args):
+    if cmd == "clear":
+        return {"enabled": [], "allow": []}
+    if not args:
+        raise Refused(f"{cmd} needs a name")
+    enabled, allow = set(config["enabled"]), set(config["allow"])
+    if cmd in ("on", "off"):
+        if args[0] not in LISTS:
+            raise Refused("there is no such list")
+        (enabled.add if cmd == "on" else enabled.discard)(args[0])
+    else:
+        domain = clean(args[0])
+        if not domain:
+            raise Refused("not a valid domain name")
+        (allow.add if cmd == "allow" else allow.discard)(domain)
+        if len(allow) > MAX_ALLOW:
+            raise Refused("too many allowed domains")
+    return {"enabled": [i for i in LISTS if i in enabled], "allow": sorted(allow)}
+
+
+def change(cmd, args):
+    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+    lock = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        before = edited({}, "clear", []) if cmd == "clear" else load()
+        after = edited(before, cmd, args)
+        write_atomic(STATE, json.dumps(after), 0o644)
+        try:
+            apply(after)
+        except Exception:
+            if cmd != "clear":
+                write_atomic(STATE, json.dumps(before), 0o644)
+                try:
+                    apply(before)
+                except Exception:
+                    pass                    # the first failure is the one to report
+            raise
+        return after
+    finally:
+        os.close(lock)
+
+
+# ------------------------------------------------------------- download
+
+def names_in(text):
+    names = {clean(line) for line in text.splitlines() if line and line[0] != "#"}
+    names.discard(None)
+    return names
+
+
+def fetch():
+    failed = []
+    for lid in load()["enabled"]:
+        try:
+            request = urllib.request.Request(LISTS[lid], headers={"User-Agent": "netwatch"})
+            with urllib.request.urlopen(request, timeout=30) as r:
+                raw = r.read(MAX_DOWNLOAD + 1)
+            names = names_in(raw.decode("utf-8", "replace"))
+            if len(raw) > MAX_DOWNLOAD or len(names) < MIN_NAMES:
+                raise ValueError("not a usable list")
+            write_atomic(f"{DATA}/{lid}.txt", "\n".join(sorted(names)) + "\n", 0o640)
+        except (OSError, ValueError) as e:
+            failed.append(lid)              # the previous download stays in use
+            print(f"netwatch-lists: {lid}: {e}", file=sys.stderr)
+    if failed:
+        raise RuntimeError("not updated: " + ", ".join(failed))
+    return {}
+
+
+# ------------------------------------------------------------- filter
+
+class Filter:
+    def __init__(self):
+        self.lists, self.allow, self.info, self.recent = {}, set(), {}, {}
+
+    def load(self, config):
+        lists, info = {}, {}
+        for lid in config["enabled"]:
+            path = f"{DATA}/{lid}.txt"
+            with open(path, encoding="ascii") as f:
+                lists[lid] = set(f.read().split())
+            info[lid] = {"entries": len(lists[lid]), "updated": round(os.stat(path).st_mtime),
+                         "blocked": self.info.get(lid, {}).get("blocked", 0)}
+        self.lists, self.info = lists, info
+        self.allow = PROTECTED | set(config["allow"])
+        self.recent = {n: r for n, r in self.recent.items() if self.match(n)}
+
+    def match(self, name):
+        """The list that blocks name, or None."""
+        chain = list(parents(name))
+        if any(p in self.allow for p in chain):
+            return None
+        return next((lid for lid, names in self.lists.items() if any(p in names for p in chain)), None)
+
+    def blocks(self, name, now):
+        lid = self.match(name)
+        if lid is None:
+            return False
+        self.info[lid]["blocked"] += 1
+        old = self.recent.pop(name, {"n": 0})   # the latest is last
+        self.recent[name] = {"n": old["n"] + 1, "last": round(now), "list": lid}
+        if len(self.recent) > MAX_RECENT:
+            del self.recent[next(iter(self.recent))]
+        return True
+
+    def answer(self, message, now):
+        """The Varlink replies to one call: (reply or None, keep)."""
+        method, params = message.get("method"), message.get("parameters")
+        if method == HOOK + "QueryFilter":
+            reply = {"parameters": {"filterLabelsMin": 2}}
+            if message.get("more"):
+                reply["continues"] = True       # never changes; the connection stays open
+        elif method == HOOK + "ResolveRecord":
+            names = set()
+            for q in (params or {}).get("question") or []:
+                names.add(str(q["key"]["name"]).lower().rstrip("."))
+            hit = any([self.blocks(n, now) for n in names if n])
+            reply = {"parameters": {"rcode": 3} if hit else {}}     # 3: NXDOMAIN
+        else:
+            reply = {"error": "org.varlink.service.MethodNotFound", "parameters": {"method": str(method)[:200]}}
+        return None if message.get("oneway") else reply
+
+
+class Client:
+    def __init__(self, sock):
+        self.sock, self.buf, self.out = sock, b"", b""
+
+
+def serve():
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        raise Refused("started by systemd only")
+    wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    signal.set_wakeup_fd(wake_w)
+    signal.signal(signal.SIGHUP, lambda *_: None)      # only wakes the loop
+    listener = socket.socket(fileno=3)
+    listener.setblocking(False)
+    sel = selectors.DefaultSelector()
+    sel.register(wake_r, selectors.EVENT_READ, "wake")
+    sel.register(listener, selectors.EVENT_READ, "listen")
+    names, clients = Filter(), set()
+    reload, dirty, last, current = True, False, 0.0, ""
+
+    def close(c):
+        sel.unregister(c.sock)
+        c.sock.close()
+        clients.discard(c)
+
+    def flush(c):
+        try:
+            while c.out:
+                c.out = c.out[c.sock.send(c.out):]
+        except BlockingIOError:
+            pass
+        sel.modify(c.sock, selectors.EVENT_READ | (selectors.EVENT_WRITE if c.out else 0), c)
+
+    while True:
+        if reload:
+            reload = False
+            try:
+                config = load()
+                names.load(config)
+                current, dirty, last = stamp(config), True, 0.0
+            except (Refused, OSError, UnicodeError) as e:   # keep what we have
+                print(f"netwatch-lists: not loaded: {e}", file=sys.stderr, flush=True)
+        mono = time.monotonic()
+        if dirty and mono - last >= 2:
+            write_atomic(STATUS, json.dumps({"stamp": current, "lists": names.info, "recent": [
+                {"name": n, **r} for n, r in reversed(names.recent.items())]}), 0o640)
+            dirty, last = False, mono
+        for key, events in sel.select(max(0.0, last + 2 - mono) if dirty else None):
+            c = key.data
+            if c == "wake":
+                os.read(wake_r, 512)
+                reload = True
+                continue
+            if c == "listen":
+                try:
+                    sock, _ = listener.accept()
+                except OSError:
+                    continue
+                if len(clients) >= MAX_CLIENTS:
+                    sock.close()
+                    continue
+                sock.setblocking(False)
+                c = Client(sock)
+                clients.add(c)
+                sel.register(sock, selectors.EVENT_READ, c)
+                continue
+            try:
+                if events & selectors.EVENT_READ:
+                    chunk = c.sock.recv(65536)
+                    if not chunk:
+                        close(c)
+                        continue
+                    *calls, c.buf = (c.buf + chunk).split(b"\0")
+                    if len(c.buf) > MAX_MESSAGE:
+                        raise ValueError("message too long")
+                    for call in calls:
+                        reply = names.answer(json.loads(call), time.time())
+                        if reply is not None:
+                            c.out += json.dumps(reply).encode() + b"\0"
+                        dirty = dirty or "rcode" in (reply or {}).get("parameters", {})
+                flush(c)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                close(c)
+
+
+def main():
+    cmd, args = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
+    if cmd == "list":
+        return load()
+    if cmd == "fetch":
+        return fetch()
+    if cmd == "serve":
+        return serve()
+    if cmd in ("on", "off", "allow", "disallow", "clear"):
+        if os.geteuid() != 0:
+            raise Refused("must run as root (via pkexec)")
+        return change(cmd, args)
+    raise Refused("usage: netwatch-lists on|off ID | allow|disallow DOMAIN | clear | list")
+
+
+def run():
+    try:
+        print(json.dumps({"ok": True, **main()}))
+        return 0
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)[:300] or type(e).__name__}))
+        return 2 if isinstance(e, Refused) else 3
+
+
+if __name__ == "__main__":
+    sys.exit(run())

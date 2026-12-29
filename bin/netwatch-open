@@ -1,5 +1,6 @@
 #!/bin/bash
 # What Netwatch's notification buttons run: open the panel on something, or act on it.
+#   netwatch-open inspect PROMPT
 #   netwatch-open log|connections|security|block|mute [destination] [app] [site]
 # The last three come from the notification (--with), each as one argument.
 
@@ -7,6 +8,17 @@ verb=${1:-}
 dest=${2:-}
 app=${3:-}
 site=${4:-}
+
+# "Inspect with agent" in the panel. Agents ask whether to trust the folder they
+# start in, and don't remember a yes for the home folder: give them an empty one.
+# --pick: without a default agent, Omarchy offers the choice and puts the prompt
+# on the clipboard.
+if [[ $verb == inspect ]]; then
+  [[ -n $dest ]] || exit 2
+  dir=${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-netwatch/inspect
+  mkdir -p "$dir" && cd "$dir" || exit 1
+  exec omarchy-agent --pick --prompt "$dest"
+fi
 
 ipc() { omarchy-shell jvdp.netwatch "$@" >/dev/null 2>&1; }
 

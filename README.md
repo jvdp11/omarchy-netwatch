@@ -53,7 +53,7 @@ Built for the Omarchy 4.6 shell. The interface is in English.
 |---|---|
 | **Bar** | `↓1.2M ↑80K`, a mini graph, or just an icon (right-click cycles). A dot when an alert or an open finding is waiting, a warning sign when the collector has a problem. Tooltip with speeds, connection count and today's totals. |
 | **Overview** | Current speed, today's totals, a dot-matrix traffic chart (5m · 30m · 1h · 4h · 12h · 24h), and app and destination cards with live download/upload bars. Hover the chart for details. |
-| **Connections** | One row per app and destination with how many connections it stands for: domain, port, city/country, vendor, live speed and data. Sort by app or by traffic. Open a row for addresses, ASN, process and where the name came from, and to show it in the log, block its domain or copy it. |
+| **Connections** | One row per app; open it for its destinations, with how many connections each stands for: domain, port, city/country, vendor, live speed and data. Sort by app or by traffic. Right-click a destination to add its domain to the blocklist for every program, or for that program only, or to have your default Omarchy agent inspect it. Open it for addresses, ASN, process and where the name came from, and to show it in the log, block its domain or copy it. |
 | **Log** | Local SQLite history (30 days). See per-app and per-destination totals, first-seen destinations, and recent connections with TCP/UDP badges over 1h / 24h / 7d / 30d. Open a recent row to inspect the recorded endpoint and traffic. |
 | **Alerts** | After a 24-hour learning period: *"Zen → tracker.example (US · Fastly)"*, rate-limited and bundled, with buttons to show it in the log, block the domain or mute the app. Also when a blocked domain is tried (once a day per domain), when a review finishes while the panel is closed, and when the collector or the DNS helper stops. |
 | **Unusual upload** | *"rclone uploaded 480 MB"*: an app that sends more than a limit you pick (50 MB, 200 MB, 1 GB) within ten minutes, and at least three times the most it ever sent in ten minutes before. The first day only learns. TCP to outside your network; UDP/QUIC has no byte counters. |
@@ -61,11 +61,14 @@ Built for the Omarchy 4.6 shell. The interface is in English.
 | **Security · Review** | An AI review of the last 1h / 24h / 7d: a verdict, a summary, findings with severity, evidence and a concrete next step, and trackers/telemetry. |
 | **Security · CVEs** | The CISA Known-Exploited feed with your watchlist first, plus NVD search by product or score. Per CVE: **Scan this machine** (a read-only comparison of installed package versions), **Ask AI** for a plain-language assessment, and a link to the NVD entry with the vendor advisories. Nothing is probed, tested or run against any machine. |
 | **Act on findings** | **Accept** (future reviews stop reporting it), **Block** its domain system-wide, or **Ask AI** what blocking would break and what the alternatives are. |
+| **Blocklists** | Switches for three lists by [HaGeZi](https://github.com/hagezi/dns-blocklists): ads and trackers, malware and phishing, TikTok trackers. Off by default. |
+| **Blocking for one app** | Block one destination, or the whole network, for a single program; everything else keeps working. |
 | **Blocking** | Domain blocking for every program, with **attempt counters per app** via a sinkhole. Unblock any time; a manual block field too. |
 | **Search & filter** | Search by app, domain, vendor, country, IP, or port in Overview, Connections, Log, and Map. Clicking an app filters traffic; opening Log from a notification applies its filter to Log only. |
 
 Friendly app names come for free: Teams profiles (`Teams · Work`), web apps
-(`whatsapp.com`), Electron and Node tools by their real name.
+with a browser profile of their own (`whatsapp.com`), Electron and Node tools by their real name.
+Other web apps share the browser's connections and are listed as the browser.
 
 To act on a finding, see [Blocking](#blocking) and [AI review](#ai-review).
 
@@ -226,6 +229,12 @@ does. It requires systemd-resolved to be running and `nft` (package
 | `/usr/local/lib/omarchy-netwatch/` | root-owned copies of `netwatch-dns-helper` and `netwatch-block`, so root never runs a file you or a program in your home folder could change |
 | `/etc/systemd/system/omarchy-netwatch-dns.service` | the DNS helper, enabled and started |
 | `/etc/systemd/system/omarchy-netwatch-block.service` | re-applies your blocklist at boot; enabled, and only does something once `/etc/omarchy-netwatch/blocklist.json` exists |
+| `/usr/local/lib/omarchy-netwatch/netwatch-apps`, `netwatch_apps.bpf.o` | the per-app helper and its eBPF program, compiled from `bpf/` during the install (needs `clang` and `libbpf`; skipped without them, or if the kernel fails its self test) |
+| `/usr/local/lib/omarchy-netwatch/netwatch-lists` | the blocklist filter, its download and its switches |
+| `/etc/systemd/system/omarchy-netwatch-lists.socket`, `.service`, `-fetch.service`, `-fetch.timer` | the filter and its weekly download, run by the system user `omarchy-netwatch`; not enabled until you switch a list on |
+| `/usr/share/polkit-1/actions/org.omarchy.netwatch.lists.policy` | the same password rule for `netwatch-lists` |
+| `/etc/systemd/system/omarchy-netwatch-apps.service` | enforces the per-app rules; enabled and started |
+| `/usr/share/polkit-1/actions/org.omarchy.netwatch.apps.policy` | the same password rule for `netwatch-apps` |
 | `/usr/share/polkit-1/actions/org.omarchy.netwatch.block.policy` | polkit action `org.omarchy.netwatch.block`: lets the active local user run `netwatch-block` through `pkexec` after the admin password, asked for every change (`auth_admin`, never remembered) |
 
 Created later, only when you block a domain:
@@ -298,6 +307,49 @@ isn't running, connections are simply refused: still blocked.
 - **Limits:** browsers with *secure DNS* (DNS-over-HTTPS) bypass `/etc/hosts`;
   a subdomain Netwatch never saw isn't covered until you block again (no
   wildcards in `/etc/hosts`).
+
+### Blocklists
+
+**Security > Lists** has a switch per list. Switching one on downloads it from
+GitHub (HaGeZi's lists, GPL-3.0; not part of this plugin) and then once a week.
+Each change asks for the admin password.
+
+The filter is a systemd-resolved hook (`io.systemd.Resolve.Hook`, systemd 259
+or later): resolved asks it before each lookup, and a name on a list, or under
+one, doesn't exist. Your DNS servers, a VPN or Tailscale stay as they are. If
+the filter stops, lookups go on without it. **Always allow** exempts a domain
+and the names under it. The names blocked lately are kept in memory only
+(`/run/omarchy-netwatch-lists/status.json`, your user group only).
+
+Not covered: programs with their own DNS, such as a browser with secure DNS.
+
+### Blocking for one app
+
+Open a row under **Connections**: the second row of buttons blocks that
+destination, or everything, for that program only. The rules are listed under
+**Security > Blocked**, with their attempts and an **Unblock** button. Each
+change asks for the admin password.
+
+A small eBPF program on the root cgroup (`bpf/netwatch_apps.bpf.c`) refuses the
+program's new connections and UDP sends with "operation not permitted", and
+connections that are already open are closed. The program is recognised by the
+last three parts of its executable's path, as the kernel knows it. For a
+domain, `omarchy-netwatch-apps.service` follows DNS lookups and covers each
+address the domain and its subdomains resolve to, for 24 hours after it was
+last seen. Rules are in `/etc/omarchy-netwatch/apps.json`.
+
+- **An app is an executable.** Web apps are part of their browser, and scripts
+  are part of `node` or `python3`: the button names the program that is really
+  blocked. A tool whose folder has its version in it needs a new rule after an
+  update.
+- **Domains are blocked by address.** Another site on the same address (a CDN)
+  is blocked for that program too. A program with its own secure DNS can reach
+  addresses Netwatch hasn't seen. If the name isn't from a DNS lookup, only the
+  addresses in the row are blocked.
+- **DNS still works.** Loopback is never blocked, so a program without network
+  can still look names up through systemd-resolved.
+- **It isn't a sandbox.** A program can start another one, such as `curl`, that
+  has no rule. Rules hold only while the service runs.
 
 ## AI review
 
@@ -381,12 +433,17 @@ Every outbound call the plugin makes:
 | `https://services.nvd.nist.gov/rest/json/cves/2.0` | CVE searches and lookups in the CVE tab | the CVE id or your search term |
 | your DNS resolver (reverse lookup, then a forward lookup to confirm it) | when a connection's address has no name from the DNS helper; off with *Reverse DNS for unnamed addresses* in Settings | the IP address, then the name it returned |
 | Claude (`claude -p`) | On-demand AI actions using Claude, or a review with Haiku triage enabled | the relevant context, including app names, domains or bare IP addresses, vendors, ports and volumes; for a CVE, its text and reported package versions |
+| your default Omarchy agent | *Inspect with agent* in the right-click menu; opens in its own window | the program's path, name and process ids, and the domain, addresses, ports and vendor (for an app: up to 40 destinations). The agent then looks things up itself |
 | Ollama at `127.0.0.1:11434` | On-demand AI actions using Ollama; Netwatch connects directly, without proxies or redirects | the relevant context goes to the local daemon; Ollama may download a model or use a cloud model depending on its configuration |
 
 App names in that context are whatever the program calls itself (a Teams
 profile title, the folder of a script), and names and CVE texts come from the
 network: a hostile one can try to steer the model. The reply is only ever
 shown as text, and nothing is blocked, run or accepted without you.
+
+*Inspect with agent* is different: Omarchy starts its agent without permission
+prompts, so it can run commands. The prompt tells it to only look, and gives
+the names as cleaned, untrusted data, but a prompt is not a sandbox.
 
 There is no telemetry and no other network access. Links you click in the CVE
 tab open in your browser.
@@ -410,7 +467,7 @@ tab open in your browser.
   `omarchy-shell jvdp.netwatch block` command is open to those) can make the
   password dialog appear, but cannot change the blocklist without you.
 - **The installer runs from your plugin folder.** `sudo` executes
-  `bin/netwatch-install-helpers` and copies two scripts from there, so those
+  `bin/netwatch-install-helpers` and copies the helper scripts from there (and compiles `bpf/`), so those
   files are only as trustworthy as your home folder at that moment: read them
   before you run it, as with any script you give root.
 - **Untrusted text stays text.** Network metadata and AI replies are rendered
@@ -420,7 +477,13 @@ tab open in your browser.
   working directory with tools, MCP and local settings disabled) or local
   Ollama (direct loopback, bypassing proxies). Other agent adapters fail closed,
   including previously configured backends. No review may grant an agent access
-  to local tools or files.
+  to local tools or files. The one exception is *Inspect with agent*, which you
+  choose per connection: it opens your default Omarchy agent, which can run
+  commands (see [Privacy and network](#privacy-and-network)).
+- **Per-app blocking and lists have a password prompt per change too.** The
+  per-app service keeps only the capabilities it needs to load its eBPF program
+  and close connections. The list filter and its download run as a system user
+  without privileges; the filter has no network.
 - **CVE checks are read-only.** The scan compares package versions; nothing is
   sent to, or run against, the software it reports on.
 
@@ -557,7 +620,7 @@ workflow in [AGENTS.md](AGENTS.md).
 | `bin/netwatch-update-db` | Downloads the DB-IP Lite databases |
 | `bin/netwatch-dns-helper` | DNS helper (root system service) |
 | `bin/netwatch-block` | Block helper: `/etc/hosts` section and nftables sinkhole (root via pkexec) |
-| `bin/netwatch-install-helpers` | Installs/removes both helpers, services and the polkit action |
+| `bin/netwatch-install-helpers` | Installs/removes the helpers, services and polkit actions |
 | `tests/` | Offline unit tests (`python3 -B -m unittest discover -s tests`) |
 | `tools/make-worldmap.py` | Regenerates `WorldMap.js` from Natural Earth data |
 

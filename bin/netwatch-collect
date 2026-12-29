@@ -261,6 +261,13 @@ class Enricher:
 # ------------------------------------------------------------- app names
 
 def app_host(line):
+    """The site of a web app that has a browser process of its own, or None.
+
+    Windows of one browser profile share a process and its connections: --app
+    only says which window opened first, and everything else in that browser
+    would be listed as that site. With its own --user-data-dir it is alone."""
+    if not re.search(r"(?:^|\s)--user-data-dir=\S", line):
+        return None
     match = re.search(r"(?:^|\s)--app=(https?://[^\s]{1,2048})(?=\s|$)", line)
     if not match:
         return None
@@ -317,6 +324,17 @@ class Apps:
             return int(stat.rsplit(")", 1)[1].split()[1])
         except (OSError, ValueError, IndexError):
             return 0
+
+    @staticmethod
+    def exe(pid):
+        """The program's file, for blocking it; "" when we may not see it."""
+        if not pid:
+            return ""
+        try:
+            path = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            return ""
+        return path if path.startswith("/") and path.isprintable() and len(path) <= 1024 else ""
 
     def name(self, pid, comm):
         if not pid:
@@ -1019,6 +1037,7 @@ def main():
                 app_sent[dest] = app_sent.get(dest, 0) + tx_delta
             conns.append({
                 "id": key, "proto": s["proto"], "app": apps.name(s["pid"], s["comm"]), "pid": s["pid"],
+                "exe": apps.exe(s["pid"]),
                 "ip": s["rip"], "port": s["rport"], "lport": s["lport"],
                 "domain": domain, "domainSource": source, "site": site_of(domain),
                 "org": info.get("org"), "asn": info.get("asn"), "local": local,
